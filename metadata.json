@@ -1,0 +1,8 @@
+{
+  "name": "Remix Spor Toto Analiz \u0026 Kupon",
+  "description": "15 maçlık Spor Toto bülten analizi, garantili sistem kuponu indirgeme, yapay zeka bütçe optimizasyonu, YouTube ortak görüş karşılaştırması ve canlı kupon takibi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
