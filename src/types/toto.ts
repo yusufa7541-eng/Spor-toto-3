@@ -3,7 +3,7 @@ export type LeagueCode = 'TR' | 'EU';
 export type FormResult = 'G' | 'B' | 'M';
 export type SystemMode = 'exact' | 'g14' | 'g13' | 'g12';
 export type BulletinMode = 'play' | 'live';
-export type TabId = 'bulletin' | 'ai' | 'youtube' | 'played' | 'history';
+export type TabId = 'bulletin' | 'ai' | 'gemini' | 'youtube' | 'played' | 'history';
 
 export interface MatchPercentages {
   '1': number;
@@ -149,7 +149,7 @@ export interface AiCouponStats {
   appliedFiltersSummary: string;
 }
 
-export type AiFilterProfile = 'wide' | 'medium' | 'focused';
+export type AiFilterProfile = 'wide' | 'medium' | 'focused' | 'g14' | 'g13' | 'g12';
 
 export interface AiCouponVariant {
   profile: AiFilterProfile;
@@ -218,4 +218,47 @@ export interface GenerationResult {
 export interface PackedBlock {
   picks: PickOption[][];
   columnCount: number;
+}
+
+export type GeminiStrategy = 'balanced' | 'safe' | 'contrarian';
+
+export interface GeminiCouponMatch {
+  id: number;
+  home: string;
+  away: string;
+  league: LeagueCode;
+  date: string;
+  pct: MatchPercentages;
+  picks: PickOption[];
+  status: 'Banko' | 'Çifte' | 'Kapalı';
+  reason: string;
+  analysis?: string[];
+}
+
+export interface GeminiGroundingSource {
+  title: string;
+  uri: string;
+}
+
+export interface GeminiCouponData {
+  weekTitle: string;
+  strategySummary: string;
+  searchDateLabel: string;
+  generatedAtISO: string;
+  minTL: number;
+  maxTL: number;
+  unitPrice: number;
+  strategy: GeminiStrategy;
+  systemMode: SystemMode;
+  matches: GeminiCouponMatch[];
+  selections: Record<number, PickOption[]>;
+  lockedIds: number[];
+  filters: FilterConfig;
+  groundingSources: GeminiGroundingSource[];
+  modelUsed?: string;
+  targetDoubles?: number | null;
+  targetTriples?: number | null;
+  targetComboMode?: 'auto' | 'exact' | 'filtered';
+  fromCache?: boolean;
+  cachedAtISO?: string;
 }

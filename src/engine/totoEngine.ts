@@ -2,6 +2,7 @@ import {
   BlendedMatchEval,
   FilterConfig,
   FormResult,
+  GeminiCouponData,
   GenerationResult,
   MatchItem,
   PayoutBand,
@@ -93,33 +94,97 @@ export function injuryPenalty(txt?: string): number {
   return Math.min(18, Math.round(totalPenalty * 10) / 10);
 }
 
+function normalizeTeamToken(raw: string): string {
+  return (raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ı/g, 'i')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function findGeminiPicksForMatch(
+  m: MatchItem,
+  geminiCoupon?: GeminiCouponData | null
+): { picks: PickOption[]; pct: MatchItem['pct'] } | null {
+  if (!geminiCoupon || !Array.isArray(geminiCoupon.matches) || geminiCoupon.matches.length === 0) {
+    return null;
+  }
+  const hNorm = normalizeTeamToken(m.home);
+  const aNorm = normalizeTeamToken(m.away);
+  const hFirst = hNorm.split(' ')[0] || '';
+  const aFirst = aNorm.split(' ')[0] || '';
+
+  // 1) Exact / token match across teams
+  const byTeam = geminiCoupon.matches.find((gm) => {
+    const gh = normalizeTeamToken(gm.home);
+    const ga = normalizeTeamToken(gm.away);
+    const hOk = gh === hNorm || (hFirst.length >= 3 && gh.includes(hFirst));
+    const aOk = ga === aNorm || (aFirst.length >= 3 && ga.includes(aFirst));
+    return hOk && aOk;
+  });
+
+  // 2) Fallback to ID match only when at least one team name matches or Gemini week matches
+  const byId = geminiCoupon.matches.find((gm) => gm.id === m.id);
+  const target = byTeam ?? byId;
+  if (!target) return null;
+
+  const picks = geminiCoupon.selections?.[target.id] ?? target.picks ?? [];
+  if (picks.length === 0) return null;
+  return { picks, pct: target.pct || m.pct };
+}
+
 export function getBlendedWeights(
   m: MatchItem,
-  ytChannels: YouTubeChannel[]
+  ytChannels: YouTubeChannel[],
+  geminiCoupon?: GeminiCouponData | null
 ): BlendedMatchEval {
+  // 1) Pure 5-match form score (~15% weight)
   const hRaw = computeFormScore(m.form?.home);
   const aRaw = computeFormScore(m.form?.away);
-  const hAdj = Math.max(5, hRaw - injuryPenalty(m.missing?.home) + 5);
-  const aAdj = Math.max(5, aRaw - injuryPenalty(m.missing?.away));
+  const hForm = Math.max(8, hRaw + 5); // slight home edge
+  const aForm = Math.max(8, aRaw);
 
   const draws =
     (m.form?.home ?? []).filter((r) => r === 'B').length +
     (m.form?.away ?? []).filter((r) => r === 'B').length;
 
-  const xAdj = 15 + draws * 3 + Math.max(0, 25 - Math.abs(hAdj - aAdj) * 0.4) * 0.5;
-  const fTot = hAdj + xAdj + aAdj;
-  const frm = {
-    '1': (hAdj / fTot) * 100,
-    X: (xAdj / fTot) * 100,
-    '2': (aAdj / fTot) * 100
+  const xForm = 14 + draws * 3 + Math.max(0, 25 - Math.abs(hForm - aForm) * 0.4) * 0.5;
+  const formTot = Math.max(1, hForm + xForm + aForm);
+  const formDist = {
+    '1': (hForm / formTot) * 100,
+    X: (xForm / formTot) * 100,
+    '2': (aForm / formTot) * 100
   };
 
+  // 2) Dedicated injury / absence signal (~5% weight)
+  const pHome = injuryPenalty(m.missing?.home);
+  const pAway = injuryPenalty(m.missing?.away);
+  const hInj = Math.max(8, 38 - pHome * 1.45 + pAway * 0.85);
+  const aInj = Math.max(8, 34 - pAway * 1.45 + pHome * 0.85);
+  const xInj = 28 + Math.min(10, (pHome + pAway) * 0.35);
+  const injTot = Math.max(1, hInj + xInj + aInj);
+  const injDist = {
+    '1': (hInj / injTot) * 100,
+    X: (xInj / injTot) * 100,
+    '2': (aInj / injTot) * 100
+  };
+
+  // 3) Public Spor Toto % (~20% weight)
   const base = {
     '1': m.pct['1'] ?? 34,
     X: m.pct['X'] ?? 33,
     '2': m.pct['2'] ?? 33
   };
 
+  // 4) YouTube consensus (~20% weight when channels voted)
   const ytVotes: Record<PickOption, number> = { '1': 0, X: 0, '2': 0 };
   let activeCh = 0;
   const summaryArr: string[] = [];
@@ -136,17 +201,61 @@ export function getBlendedWeights(
     }
   });
 
-  const weights = { ...base };
-  if (activeCh > 0) {
-    PICK_OPTIONS.forEach((k) => {
-      const ytPct = (ytVotes[k] / activeCh) * 100;
-      weights[k] = Math.round((base[k] * 0.5 + ytPct * 0.3 + frm[k] * 0.2) * 10) / 10;
-    });
-  } else {
-    PICK_OPTIONS.forEach((k) => {
-      weights[k] = Math.round((base[k] * 0.7 + frm[k] * 0.3) * 10) / 10;
-    });
+  const ytDist = {
+    '1': activeCh > 0 ? (ytVotes['1'] / activeCh) * 100 : 0,
+    X: activeCh > 0 ? (ytVotes.X / activeCh) * 100 : 0,
+    '2': activeCh > 0 ? (ytVotes['2'] / activeCh) * 100 : 0
+  };
+
+  // 5) Gemini coupon signal (~40% weight when Gemini coupon is present)
+  const gemMatch = findGeminiPicksForMatch(m, geminiCoupon);
+  const gemDist: Record<PickOption, number> = { '1': 0, X: 0, '2': 0 };
+  if (gemMatch) {
+    const gp = gemMatch.picks;
+    if (gp.length === 1) {
+      const banko = gp[0];
+      const others = PICK_OPTIONS.filter((o) => o !== banko);
+      const otherSum = Math.max(1, (gemMatch.pct[others[0]] ?? 10) + (gemMatch.pct[others[1]] ?? 10));
+      gemDist[banko] = 90;
+      gemDist[others[0]] = 10 * ((gemMatch.pct[others[0]] ?? 10) / otherSum);
+      gemDist[others[1]] = 10 - gemDist[others[0]];
+    } else if (gp.length === 2) {
+      const [pA, pB] = gp;
+      const unselected = PICK_OPTIONS.find((o) => o !== pA && o !== pB)!;
+      const pctA = Math.max(5, gemMatch.pct[pA] ?? 40);
+      const pctB = Math.max(5, gemMatch.pct[pB] ?? 40);
+      const abSum = pctA + pctB;
+      gemDist[pA] = 90 * (pctA / abSum);
+      gemDist[pB] = 90 * (pctB / abSum);
+      gemDist[unselected] = 10;
+    } else {
+      const s = Math.max(1, (gemMatch.pct['1'] ?? 34) + (gemMatch.pct.X ?? 33) + (gemMatch.pct['2'] ?? 33));
+      // Blend toward uniform 33.3% so Kapalı reflects high uncertainty while preserving lean
+      gemDist['1'] = 22 + 34 * ((gemMatch.pct['1'] ?? 34) / s);
+      gemDist.X = 22 + 34 * ((gemMatch.pct.X ?? 33) / s);
+      gemDist['2'] = 100 - gemDist['1'] - gemDist.X;
+    }
   }
+
+  // Exact target weights: 40% Gemini, 20% Halkoyu, 20% YouTube, 15% Form, 5% Sakatlık
+  const wGem = gemMatch ? 0.40 : 0;
+  const wPub = 0.20;
+  const wYt = activeCh > 0 ? 0.20 : 0;
+  const wForm = 0.15;
+  const wInj = 0.05;
+  const wSum = wGem + wPub + wYt + wForm + wInj;
+
+  const weights = { ...base };
+  PICK_OPTIONS.forEach((k) => {
+    const rawVal =
+      (gemDist[k] * wGem +
+        base[k] * wPub +
+        ytDist[k] * wYt +
+        formDist[k] * wForm +
+        injDist[k] * wInj) /
+      wSum;
+    weights[k] = Math.round(rawVal * 10) / 10;
+  });
 
   // Value detection: where blended score exceeds public % by >= 9 points
   let valuePick: PickOption | null = null;
@@ -269,6 +378,7 @@ export function generateFilteredColumns(params: {
   systemMode: SystemMode;
   ytChannels: YouTubeChannel[];
   excludedColumnKeys?: Set<string>;
+  geminiCoupon?: GeminiCouponData | null;
 }): GenerationResult {
   const t0 = performance.now();
   const {
@@ -279,7 +389,8 @@ export function generateFilteredColumns(params: {
     customGroupIds,
     systemMode,
     ytChannels,
-    excludedColumnKeys
+    excludedColumnKeys,
+    geminiCoupon
   } = params;
 
   const n = matches.length;
@@ -301,7 +412,7 @@ export function generateFilteredColumns(params: {
   }
 
   const bankoMask = opts.map((a) => a.length === 1);
-  const blended = matches.map((m) => getBlendedWeights(m, ytChannels));
+  const blended = matches.map((m) => getBlendedWeights(m, ytChannels, geminiCoupon));
 
   // Precompute per-match option attributes and suffix upper bounds for pruning
   const isTr = matches.map((m) => m.league === 'TR');

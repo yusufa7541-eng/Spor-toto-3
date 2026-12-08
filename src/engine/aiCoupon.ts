@@ -4,6 +4,7 @@ import {
   AiCouponVariant,
   AiFilterProfile,
   FilterConfig,
+  GeminiCouponData,
   GenerationResult,
   MatchItem,
   PickOption,
@@ -15,6 +16,7 @@ import { generateFilteredColumns, getBlendedWeights, PICK_OPTIONS } from './toto
 export interface AiGenerationParams {
   matches: MatchItem[];
   ytChannels: YouTubeChannel[];
+  geminiCoupon?: GeminiCouponData | null;
   unitPrice: number;
   minTL: number;
   maxTL: number;
@@ -42,10 +44,11 @@ const SYSTEM_MODE_LABELS: Record<SystemMode, string> = {
 
 function evaluateMatchUncertainties(
   matches: MatchItem[],
-  ytChannels: YouTubeChannel[]
+  ytChannels: YouTubeChannel[],
+  geminiCoupon?: GeminiCouponData | null
 ): MatchUncertaintyInfo[] {
   return matches.map((m) => {
-    const bw = getBlendedWeights(m, ytChannels);
+    const bw = getBlendedWeights(m, ytChannels, geminiCoupon);
     const total = Math.max(1, bw.weights['1'] + bw.weights.X + bw.weights['2']);
     const probs = [bw.weights['1'] / total, bw.weights.X / total, bw.weights['2'] / total];
     const entropy =
@@ -101,12 +104,31 @@ function buildSelectionsFromCounts(
   return selections;
 }
 
+function scoreBudgetFit(
+  cols: number,
+  minCols: number,
+  maxCols: number,
+  targetCols: number,
+  rawCount: number
+): number {
+  if (cols === 0) return 1e9;
+  if (cols >= minCols && cols <= maxCols) {
+    // Inside budget range: prefer closer to target and slightly wider raw coverage
+    return Math.abs(cols - targetCols) * 0.05 - Math.min(0.04, Math.log10(Math.max(1, rawCount)) * 0.008);
+  }
+  if (cols > maxCols) {
+    return 100 + (cols - maxCols);
+  }
+  return 100 + (minCols - cols);
+}
+
 function buildVariantForProfile(params: {
   profile: AiFilterProfile;
   matches: MatchItem[];
   evaluated: MatchUncertaintyInfo[];
   byUncertainty: MatchUncertaintyInfo[];
   ytChannels: YouTubeChannel[];
+  geminiCoupon?: GeminiCouponData | null;
   minCols: number;
   maxCols: number;
   targetCols: number;
@@ -118,57 +140,90 @@ function buildVariantForProfile(params: {
     evaluated,
     byUncertainty,
     ytChannels,
+    geminiCoupon,
     minCols,
     maxCols,
     targetCols,
     strategy
   } = params;
 
-  const meta: Record<AiFilterProfile, { title: string; subtitle: string }> = {
+  const meta: Record<AiFilterProfile, { title: string; subtitle: string; mode: SystemMode }> = {
     wide: {
-      title: '1. Geniş Kapsam · Çoklu Filtre',
-      subtitle: '1/X/2 seçimi çok, geniş ham havuz, derin istatistiksel eleme ve sistem indirgeme'
+      title: '1. Geniş Filtre',
+      subtitle: '1/X/2 seçimi çok · Sadece filtre (indirgemesiz)',
+      mode: 'exact'
     },
     medium: {
-      title: '2. Ortalama · Dengeli Filtre',
-      subtitle: 'Orta düzey çifte/kapalı dağılımı ve dengeli filtre + sistem indirgeme'
+      title: '2. Orta Filtre',
+      subtitle: 'Dengeli 1/X/2 · Sadece filtre (indirgemesiz)',
+      mode: 'exact'
     },
     focused: {
-      title: '3. Dar Çekirdek · Az Filtre',
-      subtitle: '1/X/2 seçimi az, net banko/çifte omurgası ve hafif filtre koruması'
+      title: '3. Az Filtre',
+      subtitle: '1/X/2 seçimi az · Hafif filtre (indirgemesiz)',
+      mode: 'exact'
+    },
+    g14: {
+      title: '4. 14 Garantili',
+      subtitle: 'Geniş kapsam + filtreleme + 14 garantili indirgeme',
+      mode: 'g14'
+    },
+    g13: {
+      title: '5. 13 Garantili',
+      subtitle: 'Çok geniş kapsam + filtreleme + 13 garantili indirgeme',
+      mode: 'g13'
+    },
+    g12: {
+      title: '6. 12 Garantili',
+      subtitle: 'Maksimum kapsam + filtreleme + 12 garantili indirgeme',
+      mode: 'g12'
     }
   };
 
-  // 1) Profile-specific organic base pick counts
+  const fixedMode: SystemMode = meta[profile].mode;
+
+  // 1) Initial organic pick counts per profile
   const pickCounts = new Map<number, 1 | 2 | 3>();
   byUncertainty.forEach((item) => {
     const topProb = item.top1[1];
     const thirdProb = item.top3[1];
 
-    if (profile === 'wide') {
+    if (profile === 'g12' || profile === 'g13') {
       if (
-        topProb < 47 ||
-        (item.entropy >= 0.89 && thirdProb >= 15) ||
-        (item.ytSpread === 3 && topProb < 55)
+        topProb < 49 ||
+        (item.entropy >= 0.87 && thirdProb >= 14) ||
+        (item.ytSpread === 3 && topProb < 56)
       ) {
         pickCounts.set(item.m.id, 3);
-      } else if (topProb < 68 || item.margin < 34 || item.ytSpread >= 2) {
+      } else if (topProb < 70 || item.margin < 36 || item.ytSpread >= 2) {
+        pickCounts.set(item.m.id, 2);
+      } else {
+        pickCounts.set(item.m.id, 1);
+      }
+    } else if (profile === 'g14' || profile === 'wide') {
+      if (
+        topProb < 44 ||
+        (item.entropy >= 0.91 && thirdProb >= 17) ||
+        (item.ytSpread === 3 && topProb < 52)
+      ) {
+        pickCounts.set(item.m.id, 3);
+      } else if (topProb < 64 || item.margin < 29 || item.ytSpread >= 2) {
         pickCounts.set(item.m.id, 2);
       } else {
         pickCounts.set(item.m.id, 1);
       }
     } else if (profile === 'medium') {
-      if (topProb < 41 || (item.entropy >= 0.93 && thirdProb >= 20)) {
+      if (topProb < 40 || (item.entropy >= 0.94 && thirdProb >= 21)) {
         pickCounts.set(item.m.id, 3);
-      } else if (topProb < 59 || item.margin < 24 || (item.ytSpread === 3 && topProb < 64)) {
+      } else if (topProb < 57 || item.margin < 22 || (item.ytSpread === 3 && topProb < 62)) {
         pickCounts.set(item.m.id, 2);
       } else {
         pickCounts.set(item.m.id, 1);
       }
     } else {
-      if (topProb < 37 && item.entropy >= 0.96 && thirdProb >= 24) {
+      if (topProb < 36 && item.entropy >= 0.96 && thirdProb >= 24) {
         pickCounts.set(item.m.id, 3);
-      } else if (topProb < 51 || item.margin < 16) {
+      } else if (topProb < 50 || item.margin < 15) {
         pickCounts.set(item.m.id, 2);
       } else {
         pickCounts.set(item.m.id, 1);
@@ -176,25 +231,40 @@ function buildVariantForProfile(params: {
     }
   });
 
-  const computeRaw = () =>
-    byUncertainty.reduce((acc, item) => acc * (pickCounts.get(item.m.id) ?? 1), 1);
+  const computeRawFromMap = (map: Map<number, 1 | 2 | 3>) =>
+    byUncertainty.reduce((acc, item) => acc * (map.get(item.m.id) ?? 1), 1);
 
-  const minDesiredRaw =
-    profile === 'wide'
-      ? Math.max(targetCols * 40, 1200)
-      : profile === 'medium'
-        ? Math.max(targetCols * 4, 140)
-        : Math.max(minCols, Math.round(targetCols * 1.1));
+  const rawTargets: Record<AiFilterProfile, { min: number; max: number }> = {
+    wide: {
+      min: Math.max(targetCols * 4, 144),
+      max: Math.max(targetCols * 36, 2048)
+    },
+    medium: {
+      min: Math.max(Math.round(targetCols * 1.8), 64),
+      max: Math.max(targetCols * 8, 432)
+    },
+    focused: {
+      min: Math.max(minCols, Math.round(targetCols * 1.05)),
+      max: Math.max(maxCols * 2, targetCols * 2, 72)
+    },
+    g14: {
+      min: Math.max(targetCols * 5, 160),
+      max: Math.max(targetCols * 42, 2916)
+    },
+    g13: {
+      min: Math.max(targetCols * 14, 480),
+      max: Math.max(targetCols * 140, 9000)
+    },
+    g12: {
+      min: Math.max(targetCols * 30, 1200),
+      max: Math.max(targetCols * 320, 19683)
+    }
+  };
 
-  const maxSafeRaw =
-    profile === 'wide'
-      ? Math.max(targetCols * 300, 16000)
-      : profile === 'medium'
-        ? Math.max(targetCols * 16, 700)
-        : Math.max(maxCols * 2, targetCols * 2, 72);
+  const { min: minDesiredRaw, max: maxSafeRaw } = rawTargets[profile];
 
   if (profile === 'focused') {
-    while (computeRaw() > maxSafeRaw) {
+    while (computeRawFromMap(pickCounts) > maxSafeRaw) {
       const downgrade3 = [...byUncertainty]
         .reverse()
         .find((item) => (pickCounts.get(item.m.id) ?? 1) === 3);
@@ -210,7 +280,7 @@ function buildVariantForProfile(params: {
     }
   }
 
-  while (computeRaw() < minDesiredRaw) {
+  while (computeRawFromMap(pickCounts) < minDesiredRaw) {
     const candidate =
       profile === 'focused'
         ? [...byUncertainty].find((item) => (pickCounts.get(item.m.id) ?? 1) === 1) ??
@@ -221,7 +291,7 @@ function buildVariantForProfile(params: {
     pickCounts.set(candidate.m.id, (cur + 1) as 2 | 3);
   }
 
-  while (computeRaw() > maxSafeRaw) {
+  while (computeRawFromMap(pickCounts) > maxSafeRaw) {
     const leastUncertain = [...byUncertainty]
       .reverse()
       .find((item) => (pickCounts.get(item.m.id) ?? 1) > 1);
@@ -230,7 +300,7 @@ function buildVariantForProfile(params: {
     pickCounts.set(leastUncertain.m.id, (cur - 1) as 1 | 2);
   }
 
-  // 2) Calibrate filter tightness per profile
+  // 2) Initial statistical filter bounds per profile
   const baseFilters = createDefaultFilters(matches);
   const trCount = matches.filter((m) => m.league === 'TR').length;
   const euCount = matches.filter((m) => m.league === 'EU').length;
@@ -241,7 +311,7 @@ function buildVariantForProfile(params: {
   let expAway = 0;
 
   evaluated.forEach((item) => {
-    const w = getBlendedWeights(item.m, ytChannels).weights;
+    const w = getBlendedWeights(item.m, ytChannels, geminiCoupon).weights;
     const tot = Math.max(1, w['1'] + w.X + w['2']);
     const p1 = w['1'] / tot;
     const pX = w.X / tot;
@@ -262,17 +332,17 @@ function buildVariantForProfile(params: {
   const shift = strategy === 'safe' ? -1 : strategy === 'contrarian' ? 1.5 : 0;
 
   let activeFilters: FilterConfig;
-  if (profile === 'wide') {
+  if (profile === 'wide' || profile === 'g14' || profile === 'g13' || profile === 'g12') {
     const surpMin = Math.max(1, Math.round(expSurp - 1.2 + shift));
-    const surpMax = Math.min(13, Math.max(surpMin + 2, Math.round(expSurp + 1.3 + shift)));
+    const surpMax = Math.min(13, Math.max(surpMin + 2, Math.round(expSurp + 1.4 + shift)));
     const drawMin = Math.max(1, Math.round(expDraw - 1.1 + (strategy === 'contrarian' ? 0.5 : 0)));
-    const drawMax = Math.min(8, Math.max(drawMin + 1, Math.round(expDraw + 1.0)));
+    const drawMax = Math.min(8, Math.max(drawMin + 1, Math.round(expDraw + 1.2)));
     const upsetMin = strategy === 'contrarian' ? 1 : 0;
     const upsetMax = strategy === 'safe' ? 2 : strategy === 'contrarian' ? 5 : 3;
-    const homeMin = Math.max(2, Math.round(expHome - 2.2));
-    const homeMax = Math.min(13, Math.max(homeMin + 3, Math.round(expHome + 2.2)));
-    const awayMin = Math.max(1, Math.round(expAway - 2.0));
-    const awayMax = Math.min(11, Math.max(awayMin + 3, Math.round(expAway + 2.0)));
+    const homeMin = Math.max(2, Math.round(expHome - 2.3));
+    const homeMax = Math.min(13, Math.max(homeMin + 3, Math.round(expHome + 2.3)));
+    const awayMin = Math.max(1, Math.round(expAway - 2.1));
+    const awayMax = Math.min(11, Math.max(awayMin + 3, Math.round(expAway + 2.1)));
     const customMin = Math.min(clusterMultiCount, strategy === 'safe' ? 1 : 2);
     const customMax = Math.min(6, Math.max(customMin + 2, 5));
 
@@ -371,8 +441,7 @@ function buildVariantForProfile(params: {
 
   const runEval = (
     sel: Record<number, PickOption[]>,
-    flt: FilterConfig,
-    mode: SystemMode
+    flt: FilterConfig
   ): GenerationResult =>
     generateFilteredColumns({
       matches,
@@ -380,24 +449,17 @@ function buildVariantForProfile(params: {
       filters: flt,
       customBanko: {},
       customGroupIds: uncertainCluster,
-      systemMode: mode,
-      ytChannels
+      systemMode: fixedMode,
+      ytChannels,
+      geminiCoupon
     });
 
-  // Candidate system modes ordered from preferred to fallback for each profile
-  const candidateModes: SystemMode[] =
-    profile === 'wide'
-      ? ['g13', 'g12', 'g14', 'exact']
-      : profile === 'medium'
-        ? ['g14', 'exact', 'g13', 'g12']
-        : ['exact', 'g14'];
+  let currentCounts = new Map(pickCounts);
+  let selections = buildSelectionsFromCounts(byUncertainty, currentCounts);
+  let result = runEval(selections, activeFilters);
 
-  let selections = buildSelectionsFromCounts(byUncertainty, pickCounts);
-  let chosenMode: SystemMode = candidateModes[0];
-  let result = runEval(selections, activeFilters, chosenMode);
-
-  // First guarantee non-empty filtered pool if initial filter was too tight
-  if (result.filteredBeforeReduce === 0 || result.columns.length < Math.min(minCols, 3)) {
+  // Guarantee non-empty filtered pool if initial filter was too tight
+  if (result.filteredBeforeReduce === 0 || result.columns.length === 0) {
     activeFilters = {
       ...activeFilters,
       customMin: Math.max(0, activeFilters.customMin - 1),
@@ -418,113 +480,239 @@ function buildVariantForProfile(params: {
       trSurpMin: 0,
       euSurpMin: 0
     };
-    result = runEval(selections, activeFilters, chosenMode);
+    result = runEval(selections, activeFilters);
   }
 
-  // Pick the systemMode that hits closest to [minCols, maxCols] naturally
-  const pickBestMode = (
-    sel: Record<number, PickOption[]>,
-    flt: FilterConfig
-  ): { mode: SystemMode; res: GenerationResult } => {
-    let bestMode = candidateModes[0];
-    let bestRes = runEval(sel, flt, bestMode);
-    let bestDist =
-      bestRes.columns.length >= minCols && bestRes.columns.length <= maxCols
-        ? Math.abs(bestRes.columns.length - targetCols) * 0.1
-        : bestRes.columns.length < minCols
-          ? minCols - bestRes.columns.length + 50
-          : bestRes.columns.length - maxCols;
-
-    for (let i = 1; i < candidateModes.length; i++) {
-      const m = candidateModes[i];
-      const r = runEval(sel, flt, m);
-      if (r.columns.length === 0) continue;
-      const inRange = r.columns.length >= minCols && r.columns.length <= maxCols;
-      const dist = inRange
-        ? Math.abs(r.columns.length - targetCols) * 0.1
-        : r.columns.length < minCols
-          ? minCols - r.columns.length + 50
-          : r.columns.length - maxCols;
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestMode = m;
-        bestRes = r;
-      }
-    }
-    return { mode: bestMode, res: bestRes };
+  // Track best candidate seen so far across all valid steps
+  let bestState = {
+    counts: new Map(currentCounts),
+    selections,
+    filters: activeFilters,
+    result,
+    fit: scoreBudgetFit(result.columns.length, minCols, maxCols, targetCols, result.rawTotal)
   };
 
-  ({ mode: chosenMode, res: result } = pickBestMode(selections, activeFilters));
+  // Multi-step budget calibration loop (filters first to preserve wide picks, then controlled pick scaling)
+  const MAX_STEPS = 24;
+  for (let step = 0; step < MAX_STEPS; step++) {
+    const curCols = result.columns.length;
+    if (curCols >= minCols && curCols <= maxCols) break;
 
-  // Fine-tune filter bounds and/or picks naturally so columns fit [minCols, maxCols] WITHOUT any price cap
-  let safetyCounter = 0;
-  while (
-    (result.columns.length > maxCols || result.columns.length < minCols) &&
-    safetyCounter < 8
-  ) {
-    safetyCounter++;
-    let nextFilters = activeFilters;
-    let nextSelections = selections;
+    type CandidateMove = {
+      counts: Map<number, 1 | 2 | 3>;
+      selections: Record<number, PickOption[]>;
+      filters: FilterConfig;
+      res: GenerationResult;
+      fit: number;
+    };
 
-    if (result.columns.length > maxCols) {
-      if (profile !== 'focused' && activeFilters.totalSurpMax - activeFilters.totalSurpMin > 2) {
-        nextFilters = {
-          ...activeFilters,
-          totalSurpMax: activeFilters.totalSurpMax - 1,
-          drawMax: Math.max(activeFilters.drawMin + 1, activeFilters.drawMax - 1)
-        };
-      } else if (
-        profile !== 'focused' &&
-        activeFilters.upsetMax > activeFilters.upsetMin + 1
-      ) {
-        nextFilters = {
-          ...activeFilters,
-          upsetMax: activeFilters.upsetMax - 1
-        };
+    const moves: CandidateMove[] = [];
+    const tryMove = (flt: FilterConfig, nextMap: Map<number, 1 | 2 | 3>) => {
+      const sel = nextMap === currentCounts ? selections : buildSelectionsFromCounts(byUncertainty, nextMap);
+      const res = runEval(sel, flt);
+      if (res.columns.length === 0) return;
+      moves.push({
+        counts: nextMap,
+        selections: sel,
+        filters: flt,
+        res,
+        fit: scoreBudgetFit(res.columns.length, minCols, maxCols, targetCols, res.rawTotal)
+      });
+    };
+
+    if (curCols > maxCols) {
+      // A) Try tightening individual filter bounds first (preserves wide 1/X/2 coverage)
+      if (activeFilters.totalSurpMax > activeFilters.totalSurpMin + 1) {
+        tryMove({ ...activeFilters, totalSurpMax: activeFilters.totalSurpMax - 1 }, currentCounts);
+      }
+      if (profile !== 'focused' && activeFilters.totalSurpMin + 1 < activeFilters.totalSurpMax) {
+        tryMove({ ...activeFilters, totalSurpMin: activeFilters.totalSurpMin + 1 }, currentCounts);
+      }
+      if (activeFilters.drawMax > activeFilters.drawMin + 1) {
+        tryMove({ ...activeFilters, drawMax: activeFilters.drawMax - 1 }, currentCounts);
+      }
+      if (activeFilters.upsetMax > activeFilters.upsetMin) {
+        tryMove({ ...activeFilters, upsetMax: activeFilters.upsetMax - 1 }, currentCounts);
+      }
+      if (profile !== 'focused' && activeFilters.homeMax > activeFilters.homeMin + 2) {
+        tryMove({ ...activeFilters, homeMax: activeFilters.homeMax - 1 }, currentCounts);
+      }
+      if (profile !== 'focused' && activeFilters.awayMax > activeFilters.awayMin + 2) {
+        tryMove({ ...activeFilters, awayMax: activeFilters.awayMax - 1 }, currentCounts);
+      }
+      if (profile !== 'focused' && activeFilters.customMin < 4) {
+        tryMove({ ...activeFilters, customMin: activeFilters.customMin + 1 }, currentCounts);
+      }
+      if (profile !== 'focused' && activeFilters.customMax > activeFilters.customMin + 1) {
+        tryMove({ ...activeFilters, customMax: activeFilters.customMax - 1 }, currentCounts);
+      }
+      if (activeFilters.maxSeq1 > 2) {
+        tryMove({ ...activeFilters, maxSeq1: activeFilters.maxSeq1 - 1 }, currentCounts);
+      }
+      if (activeFilters.maxSeq2 > 2) {
+        tryMove({ ...activeFilters, maxSeq2: activeFilters.maxSeq2 - 1 }, currentCounts);
+      }
+
+      // B) Also evaluate stepping down the least uncertain 2->1 or 3->2 pick
+      const leastUncertain = [...byUncertainty]
+        .reverse()
+        .find((item) => (currentCounts.get(item.m.id) ?? 1) > 1);
+      if (leastUncertain) {
+        const nextMap = new Map(currentCounts);
+        const cur = nextMap.get(leastUncertain.m.id) ?? 2;
+        nextMap.set(leastUncertain.m.id, (cur - 1) as 1 | 2);
+        tryMove(activeFilters, nextMap);
+      }
+
+      // Prefer a filter-tightening move if one strictly improves fit AND gets meaningfully closer
+      // Only prefer pick reduction when filter-only moves can't reach [minCols, maxCols] or stalls
+      const curFit = scoreBudgetFit(curCols, minCols, maxCols, targetCols, result.rawTotal);
+      moves.sort((a, b) => a.fit - b.fit);
+      const bestMove = moves[0];
+      if (!bestMove || bestMove.fit >= curFit - 0.01) {
+        // If no move improved fit directly (e.g. pick downgrade went slightly below minCols),
+        // pick the move that got below maxCols with closest count so the next step can relax filters cleanly
+        const belowMax = moves.filter((m) => m.res.columns.length <= maxCols);
+        if (belowMax.length > 0) {
+          belowMax.sort((a, b) => b.res.columns.length - a.res.columns.length);
+          const jump = belowMax[0];
+          currentCounts = jump.counts;
+          selections = jump.selections;
+          activeFilters = jump.filters;
+          result = jump.res;
+        } else {
+          break;
+        }
       } else {
-        const leastUncertain = [...byUncertainty]
-          .reverse()
-          .find((item) => (pickCounts.get(item.m.id) ?? 1) > 1);
-        if (!leastUncertain) break;
-        const cur = pickCounts.get(leastUncertain.m.id) ?? 2;
-        pickCounts.set(leastUncertain.m.id, (cur - 1) as 1 | 2);
-        nextSelections = buildSelectionsFromCounts(byUncertainty, pickCounts);
+        currentCounts = bestMove.counts;
+        selections = bestMove.selections;
+        activeFilters = bestMove.filters;
+        result = bestMove.res;
       }
     } else {
+      // curCols < minCols:
+      // A) Try relaxing filters first when pool has filtered combinations excluded
+      if (activeFilters.totalSurpMax < 15) {
+        tryMove({ ...activeFilters, totalSurpMax: activeFilters.totalSurpMax + 1 }, currentCounts);
+      }
+      if (activeFilters.totalSurpMin > 0) {
+        tryMove({ ...activeFilters, totalSurpMin: activeFilters.totalSurpMin - 1 }, currentCounts);
+      }
+      if (activeFilters.drawMax < 12) {
+        tryMove({ ...activeFilters, drawMax: activeFilters.drawMax + 1 }, currentCounts);
+      }
+      if (activeFilters.drawMin > 0) {
+        tryMove({ ...activeFilters, drawMin: activeFilters.drawMin - 1 }, currentCounts);
+      }
+      if (activeFilters.upsetMax < 10) {
+        tryMove({ ...activeFilters, upsetMax: activeFilters.upsetMax + 1 }, currentCounts);
+      }
+      if (activeFilters.customMin > 0) {
+        tryMove({ ...activeFilters, customMin: activeFilters.customMin - 1 }, currentCounts);
+      }
+      if (activeFilters.customMax < 6) {
+        tryMove({ ...activeFilters, customMax: activeFilters.customMax + 1 }, currentCounts);
+      }
+      if (activeFilters.trSurpMin > 0) {
+        tryMove({ ...activeFilters, trSurpMin: activeFilters.trSurpMin - 1 }, currentCounts);
+      }
+      if (activeFilters.euSurpMin > 0) {
+        tryMove({ ...activeFilters, euSurpMin: activeFilters.euSurpMin - 1 }, currentCounts);
+      }
+      if (activeFilters.maxSeq1 < 6) {
+        tryMove({ ...activeFilters, maxSeq1: activeFilters.maxSeq1 + 1 }, currentCounts);
+      }
+      if (activeFilters.maxSeqX < 4) {
+        tryMove({ ...activeFilters, maxSeqX: activeFilters.maxSeqX + 1 }, currentCounts);
+      }
+      if (activeFilters.maxSeq2 < 5) {
+        tryMove({ ...activeFilters, maxSeq2: activeFilters.maxSeq2 + 1 }, currentCounts);
+      }
+      if (activeFilters.homeMax < 15 || activeFilters.homeMin > 0) {
+        tryMove(
+          {
+            ...activeFilters,
+            homeMin: Math.max(0, activeFilters.homeMin - 1),
+            homeMax: Math.min(15, activeFilters.homeMax + 1)
+          },
+          currentCounts
+        );
+      }
+      if (activeFilters.awayMax < 15 || activeFilters.awayMin > 0) {
+        tryMove(
+          {
+            ...activeFilters,
+            awayMin: Math.max(0, activeFilters.awayMin - 1),
+            awayMax: Math.min(15, activeFilters.awayMax + 1)
+          },
+          currentCounts
+        );
+      }
+
+      // B) Promote an uncertain match (1->2 preferred for focused, 1->2 or 2->3 for others)
       const promote =
         profile === 'focused'
-          ? [...byUncertainty].find((item) => (pickCounts.get(item.m.id) ?? 1) === 1) ??
-            [...byUncertainty].find((item) => (pickCounts.get(item.m.id) ?? 1) < 3)
-          : [...byUncertainty].find((item) => (pickCounts.get(item.m.id) ?? 1) < 3);
+          ? [...byUncertainty].find((item) => (currentCounts.get(item.m.id) ?? 1) === 1) ??
+            [...byUncertainty].find((item) => (currentCounts.get(item.m.id) ?? 1) < 3)
+          : [...byUncertainty].find((item) => (currentCounts.get(item.m.id) ?? 1) < 3);
 
       if (promote) {
-        const cur = pickCounts.get(promote.m.id) ?? 1;
-        pickCounts.set(promote.m.id, (cur + 1) as 2 | 3);
-        nextSelections = buildSelectionsFromCounts(byUncertainty, pickCounts);
+        const nextMap = new Map(currentCounts);
+        const cur = nextMap.get(promote.m.id) ?? 1;
+        nextMap.set(promote.m.id, (cur + 1) as 2 | 3);
+        tryMove(activeFilters, nextMap);
+      }
+
+      moves.sort((a, b) => a.fit - b.fit);
+      const bestMove = moves[0];
+      const curFit = scoreBudgetFit(curCols, minCols, maxCols, targetCols, result.rawTotal);
+
+      if (!bestMove) break;
+      if (bestMove.fit < curFit) {
+        currentCounts = bestMove.counts;
+        selections = bestMove.selections;
+        activeFilters = bestMove.filters;
+        result = bestMove.res;
       } else {
-        nextFilters = {
-          ...activeFilters,
-          totalSurpMin: Math.max(0, activeFilters.totalSurpMin - 1),
-          totalSurpMax: Math.min(15, activeFilters.totalSurpMax + 1),
-          drawMin: Math.max(0, activeFilters.drawMin - 1),
-          drawMax: Math.min(15, activeFilters.drawMax + 1)
-        };
+        // Accept a promote/relax move that lifts columns above minCols so next iteration can trim into range
+        const aboveMin = moves.filter((m) => m.res.columns.length >= minCols);
+        if (aboveMin.length > 0) {
+          aboveMin.sort((a, b) => a.res.columns.length - b.res.columns.length);
+          const lift = aboveMin[0];
+          currentCounts = lift.counts;
+          selections = lift.selections;
+          activeFilters = lift.filters;
+          result = lift.res;
+        } else {
+          break;
+        }
       }
     }
 
-    const best = pickBestMode(nextSelections, nextFilters);
-    if (best.res.columns.length > 0) {
-      selections = nextSelections;
-      activeFilters = nextFilters;
-      chosenMode = best.mode;
-      result = best.res;
-    } else {
-      break;
+    const newFit = scoreBudgetFit(
+      result.columns.length,
+      minCols,
+      maxCols,
+      targetCols,
+      result.rawTotal
+    );
+    if (newFit < bestState.fit) {
+      bestState = {
+        counts: new Map(currentCounts),
+        selections,
+        filters: activeFilters,
+        result,
+        fit: newFit
+      };
     }
   }
 
+  selections = bestState.selections;
+  activeFilters = bestState.filters;
+  result = bestState.result;
+
   const finalCols = result.columns;
-  const rawCount = result.rawTotal || computeRaw();
+  const rawCount = result.rawTotal || computeRawFromMap(bestState.counts);
   const filteredCount = result.filteredBeforeReduce;
 
   const finalKapali = matches.filter((m) => selections[m.id]?.length === 3).length;
@@ -534,7 +722,7 @@ function buildVariantForProfile(params: {
   const eliminatedPct =
     rawCount > 0 ? Math.max(0, Math.round(((rawCount - filteredCount) / rawCount) * 1000) / 10) : 0;
 
-  const modeLabel = SYSTEM_MODE_LABELS[chosenMode];
+  const modeLabel = SYSTEM_MODE_LABELS[fixedMode];
   const appliedFiltersSummary =
     profile === 'focused'
       ? `Mod: ${modeLabel} · ${finalKapali}K · ${finalCifte}Ç · ${finalBanko}B | Hafif Filtre: Sürpriz ${activeFilters.totalSurpMin}–${activeFilters.totalSurpMax} · Beraberlik ≤${activeFilters.drawMax} · Ardışık (1≤${activeFilters.maxSeq1}, X≤${activeFilters.maxSeqX}, 2≤${activeFilters.maxSeq2})`
@@ -547,7 +735,7 @@ function buildVariantForProfile(params: {
     selections,
     columns: finalCols,
     appliedFilters: { ...activeFilters },
-    systemMode: chosenMode,
+    systemMode: fixedMode,
     customGroupIds: Array.from(uncertainCluster),
     stats: {
       rawCount,
@@ -580,62 +768,53 @@ export function selectAiProfile(
 }
 
 /**
- * Generates 3 uncertainty-driven AI coupon options strictly through (selections, filters, systemMode)
- * with NO hidden column/price cap so transferring to BulletinTab stays 100% reproducible and freely editable.
+ * Generates 6 distinct AI coupon options:
+ * - 3 pure-filter options (wide / medium / focused) using ONLY 'exact' (no guarantee reduction)
+ * - 3 separate guarantee-system options (g14 / g13 / g12) calibrated strictly inside [minTL, maxTL]
  */
 export function buildAiCoupon(params: AiGenerationParams): AiCouponData {
-  const { matches, ytChannels, unitPrice, minTL, maxTL, strategy, preferredProfile = 'wide' } = params;
+  const {
+    matches,
+    ytChannels,
+    geminiCoupon,
+    unitPrice,
+    minTL,
+    maxTL,
+    strategy,
+    preferredProfile = 'wide'
+  } = params;
 
   const safeUnit = Math.max(1, unitPrice);
   const minCols = Math.max(1, Math.floor(minTL / safeUnit));
   const maxCols = Math.max(minCols, Math.floor(maxTL / safeUnit));
   const targetCols = Math.round((minCols + maxCols) / 2);
 
-  const evaluated = evaluateMatchUncertainties(matches, ytChannels);
+  const evaluated = evaluateMatchUncertainties(matches, ytChannels, geminiCoupon);
   const byUncertainty = [...evaluated].sort((a, b) => b.uncertainty - a.uncertainty);
 
-  const wide = buildVariantForProfile({
-    profile: 'wide',
-    matches,
-    evaluated,
-    byUncertainty,
-    ytChannels,
-    minCols,
-    maxCols,
-    targetCols,
-    strategy
-  });
-
-  const medium = buildVariantForProfile({
-    profile: 'medium',
-    matches,
-    evaluated,
-    byUncertainty,
-    ytChannels,
-    minCols,
-    maxCols,
-    targetCols,
-    strategy
-  });
-
-  const focused = buildVariantForProfile({
-    profile: 'focused',
-    matches,
-    evaluated,
-    byUncertainty,
-    ytChannels,
-    minCols,
-    maxCols,
-    targetCols,
-    strategy
-  });
+  const make = (profile: AiFilterProfile) =>
+    buildVariantForProfile({
+      profile,
+      matches,
+      evaluated,
+      byUncertainty,
+      ytChannels,
+      geminiCoupon,
+      minCols,
+      maxCols,
+      targetCols,
+      strategy
+    });
 
   const variants: Record<AiFilterProfile, AiCouponVariant> = {
-    wide,
-    medium,
-    focused
+    wide: make('wide'),
+    medium: make('medium'),
+    focused: make('focused'),
+    g14: make('g14'),
+    g13: make('g13'),
+    g12: make('g12')
   };
-  const active = variants[preferredProfile] ?? wide;
+  const active = variants[preferredProfile] ?? variants.wide;
 
   return {
     selections: active.selections,

@@ -23,6 +23,7 @@ import {
   BulletinMode,
   FilterConfig,
   FilterPreset,
+  GeminiCouponData,
   GenerationResult,
   LiveMatchStatus,
   MatchItem,
@@ -74,6 +75,7 @@ interface BulletinTabProps {
   onSaveCoupon: (sourceName: string, cols: PickOption[][], isPlayed: boolean) => void;
   onOpenPacker: () => void;
   ytChannels: YouTubeChannel[];
+  geminiCoupon?: GeminiCouponData | null;
   onUpdateSquadInfo: (
     matchId: number,
     patch: { missingHome: string; missingAway: string; lineupHome: string; lineupAway: string }
@@ -182,6 +184,7 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
   onSaveCoupon,
   onOpenPacker,
   ytChannels,
+  geminiCoupon = null,
   onUpdateSquadInfo,
   onRefreshMatchIntel,
   refreshingMatchId,
@@ -351,7 +354,7 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                 <button
                   type="button"
                   onClick={() => onChangeBulletinMode('play')}
-                  className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`px-2 py-1 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     bulletinMode === 'play'
                       ? 'bg-emerald-600 text-white shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
@@ -362,7 +365,7 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                 <button
                   type="button"
                   onClick={() => onChangeBulletinMode('live')}
-                  className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`px-2 py-1 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     bulletinMode === 'live'
                       ? 'bg-emerald-600 text-white shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
@@ -377,7 +380,7 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                   <button
                     type="button"
                     onClick={onSetAllFavorites}
-                    className="px-2.5 py-1 rounded-lg text-xs font-medium bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    className="px-2 py-1 rounded-md text-[11px] font-medium bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     Favoriler
                   </button>
@@ -385,7 +388,7 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                     type="button"
                     onClick={onSetSmartValuePicks}
                     title="Model + YouTube ağırlıklı çifte/banko başlangıcı doldur"
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Sparkles className="w-3 h-3 text-emerald-600" />
                     <span>Karma</span>
@@ -395,7 +398,7 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                     onClick={onSyncApiFootball}
                     disabled={isSyncingApiFootball}
                     title="Çoklu kaynaktan 5+ maç oynayan sakat, cezalı ve muhtemel 11 verilerini tara"
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-sky-50 hover:bg-sky-100 disabled:opacity-50 text-sky-800 border border-sky-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-sky-50 hover:bg-sky-100 disabled:opacity-50 text-sky-800 border border-sky-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <RefreshCw className={`w-3 h-3 text-sky-600 ${isSyncingApiFootball ? 'animate-spin' : ''}`} />
                     <span>{isSyncingApiFootball ? 'Taranıyor...' : 'Eksikleri Tara'}</span>
@@ -403,7 +406,7 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                   <button
                     type="button"
                     onClick={onClearSelections}
-                    className="px-2.5 py-1 rounded-lg text-xs font-medium bg-white hover:bg-rose-50 text-rose-600 border border-slate-200 hover:border-rose-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    className="px-2 py-1 rounded-md text-[11px] font-medium bg-white hover:bg-rose-50 text-rose-600 border border-slate-200 hover:border-rose-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     Temizle
                   </button>
@@ -412,7 +415,7 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                 <button
                   type="button"
                   onClick={onClearMatchResults}
-                  className="px-2.5 py-1 rounded-lg text-xs font-medium bg-white hover:bg-rose-50 text-rose-600 border border-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="px-2 py-1 rounded-md text-[11px] font-medium bg-white hover:bg-rose-50 text-rose-600 border border-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Skorları Sıfırla
                 </button>
@@ -427,63 +430,81 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
               const isOpen = expandedMatchIds.has(m.id);
               const fav = getFavoriteOutcome(m, customBanko);
               const isCustomFav = !!customBanko[m.id];
-              const evalData = getBlendedWeights(m, ytChannels);
+              const evalData = getBlendedWeights(m, ytChannels, geminiCoupon);
               const riskTags = getMatchRiskTags(m, evalData);
               const liveRes = matchResults[m.id] ?? null;
               const liveSt = liveStatuses[m.id];
 
               return (
                 <div key={m.id} className={isOpen ? 'bg-emerald-50/45' : ''}>
-                  <div className="px-3 py-2 hover:bg-slate-50/90 transition-colors">
-                    <div className="flex items-center justify-between gap-2">
+                  <div className="px-3 py-2.5 hover:bg-slate-50/90 transition-colors flex items-start justify-between gap-2.5">
+                    {/* Left Column: Team Names on Top + Analizi Aç & Full Date/Time Underneath */}
+                    <div className="min-w-0 flex-1 space-y-1.5">
                       <button
                         type="button"
                         onClick={() => onToggleExpandMatch(m.id)}
-                        className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer group"
+                        className="flex items-center gap-2 min-w-0 w-full text-left cursor-pointer group pt-0.5"
                       >
-                        <span className="w-5 h-5 rounded bg-slate-100 border border-slate-200 text-[10px] font-mono font-bold text-slate-600 flex items-center justify-center shrink-0 group-hover:border-emerald-500 group-hover:text-emerald-700">
+                        <span className="w-6 h-6 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-mono font-bold text-slate-700 flex items-center justify-center shrink-0 group-hover:border-emerald-500 group-hover:bg-emerald-50 group-hover:text-emerald-700 transition-colors">
                           {m.id}
                         </span>
-                        <div className="min-w-0 flex-1 space-y-0.5">
-                          <div className="flex items-center gap-1.5 min-w-0 text-[13px] font-semibold text-slate-900 leading-snug group-hover:text-emerald-700 transition-colors">
-                            <TeamCrest name={m.home} size="xs" />
+
+                        <div className="flex items-center gap-1.5 min-w-0 flex-1 text-[13px] font-semibold text-slate-900 group-hover:text-emerald-700 transition-colors">
+                          <span className="inline-flex items-center gap-1.5 min-w-0">
+                            <TeamCrest name={m.home} size="sm" />
                             <span className="truncate">{m.home}</span>
-                            <span className="text-slate-400 font-normal shrink-0">–</span>
-                            <TeamCrest name={m.away} size="xs" />
+                          </span>
+                          <span className="text-slate-400 font-normal shrink-0">–</span>
+                          <span className="inline-flex items-center gap-1.5 min-w-0">
+                            <TeamCrest name={m.away} size="sm" />
                             <span className="truncate">{m.away}</span>
-                          </div>
-                          <div className="text-[10px] text-slate-500 flex items-center gap-1 flex-wrap leading-tight tabular-nums">
-                            <span>{m.league === 'TR' ? 'TR' : 'Avrupa'}</span>
-                            <span aria-hidden="true">·</span>
-                            <span>{m.date}</span>
-                            {(liveSt?.state === 'in' || liveSt?.state === 'post' || (matchScores[m.id] && liveRes)) && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span
-                                  className={`px-1.5 py-0.5 rounded font-mono font-bold text-[9px] ${
-                                    liveSt?.state === 'in'
-                                      ? 'bg-emerald-600 text-white'
-                                      : 'bg-slate-700 text-white'
-                                  }`}
-                                >
-                                  {liveSt?.label || 'MS'} {matchScores[m.id] || ''}
-                                </span>
-                              </>
-                            )}
-                            {riskTags.length > 0 && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span className="text-amber-700 font-medium truncate">
-                                  {riskTags.join(' · ')}
-                                </span>
-                              </>
-                            )}
-                          </div>
+                          </span>
                         </div>
                       </button>
 
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pl-8">
+                        <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 tabular-nums whitespace-nowrap">
+                          <span className="font-semibold text-slate-700">
+                            {m.league === 'TR' ? 'Süper Lig' : 'Avrupa'}
+                          </span>
+                          <span className="text-slate-300">·</span>
+                          <span className="font-mono font-medium text-slate-700">{m.date}</span>
+                        </span>
+
+                        <button
+                          type="button"
+                          onClick={() => onToggleExpandMatch(m.id)}
+                          className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                            isOpen
+                              ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                              : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                          }`}
+                        >
+                          {isOpen ? 'Analizi Kapat' : 'Analizi Aç'}
+                        </button>
+
+                        {(liveSt?.state === 'in' || liveSt?.state === 'post' || (matchScores[m.id] && liveRes)) && (
+                          <span
+                            className={`font-mono font-bold text-[10px] whitespace-nowrap ${
+                              liveSt?.state === 'in' ? 'text-emerald-700' : 'text-slate-800'
+                            }`}
+                          >
+                            {liveSt?.label || 'MS'} {matchScores[m.id] || ''}
+                          </span>
+                        )}
+
+                        {riskTags.length > 0 && (
+                          <span className="text-[10px] text-amber-700 font-medium hidden sm:inline">
+                            · {riskTags.slice(0, 2).join(' · ')}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Right Column: 1/X/2 Picks + Banko Directly Underneath */}
+                    <div className="flex flex-col items-end gap-1 shrink-0">
                       {bulletinMode === 'play' ? (
-                        <div className="flex items-center gap-1 shrink-0">
+                        <div className="flex items-center gap-1">
                           {PICK_OPTIONS.map((opt) => {
                             const active = sel.includes(opt);
                             const activeCls =
@@ -497,7 +518,7 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                                 key={opt}
                                 type="button"
                                 onClick={() => onTogglePick(m.id, opt)}
-                                className={`w-9 h-8 sm:h-9 rounded-md border text-[11px] font-bold flex flex-col items-center justify-center leading-none transition-colors cursor-pointer ${
+                                className={`w-9 h-9 rounded-md border text-[11px] font-bold flex flex-col items-center justify-center leading-none transition-colors cursor-pointer ${
                                   active
                                     ? activeCls
                                     : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-slate-400 hover:bg-slate-100'
@@ -512,14 +533,14 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                           })}
                         </div>
                       ) : (
-                        <div className="flex items-center gap-1 shrink-0">
+                        <div className="flex items-center gap-1">
                           <input
                             type="text"
                             value={matchScores[m.id] ?? ''}
                             onChange={(e) => onSetMatchScore(m.id, e.target.value)}
                             placeholder="2-1"
                             aria-label={`${m.home} - ${m.away} skor`}
-                            className="w-12 h-8 text-center text-[11px] font-mono bg-white border border-slate-300 rounded-md text-slate-900 placeholder-slate-400 focus:border-emerald-600 focus:outline-none"
+                            className="w-12 h-9 text-center text-[11px] font-mono bg-white border border-slate-300 rounded-md text-slate-900 placeholder-slate-400 focus:border-emerald-600 focus:outline-none"
                           />
                           {PICK_OPTIONS.map((opt) => {
                             const active = liveRes === opt;
@@ -534,7 +555,7 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                                 key={opt}
                                 type="button"
                                 onClick={() => onSetMatchResult(m.id, active ? null : opt)}
-                                className={`w-8 h-8 rounded-md border text-[11px] font-bold transition-colors cursor-pointer ${
+                                className={`w-8 h-9 rounded-md border text-[11px] font-bold transition-colors cursor-pointer ${
                                   active
                                     ? activeCls
                                     : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-slate-400'
@@ -546,24 +567,9 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                           })}
                         </div>
                       )}
-                    </div>
-
-                    {/* Minimal sub-row: Analysis toggle & Filter Banko */}
-                    <div className="flex items-center justify-between gap-2 pl-7 mt-1 text-[11px] text-slate-500">
-                      <button
-                        type="button"
-                        onClick={() => onToggleExpandMatch(m.id)}
-                        className={`font-semibold cursor-pointer transition-colors ${
-                          isOpen
-                            ? 'text-amber-700 hover:text-amber-800'
-                            : 'text-emerald-700 hover:text-emerald-800'
-                        }`}
-                      >
-                        {isOpen ? 'Analizi Kapat' : 'Analizi Aç'}
-                      </button>
 
                       <div className="inline-flex items-center gap-1">
-                        <span className="text-[10px] text-slate-500">Banko:</span>
+                        <span className="text-[10px] font-medium text-slate-500 mr-0.5">Banko:</span>
                         {PICK_OPTIONS.map((bOpt) => {
                           const isB = fav === bOpt;
                           return (
@@ -593,6 +599,7 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                       <MatchAnalysisPane
                         match={m}
                         ytChannels={ytChannels}
+                        geminiCoupon={geminiCoupon}
                         userNote={userNotes[m.id] ?? ''}
                         onUpdateNote={onUpdateNote}
                         onUpdateSquadInfo={onUpdateSquadInfo}
@@ -650,6 +657,7 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                   <MatchAnalysisPane
                     match={m}
                     ytChannels={ytChannels}
+                    geminiCoupon={geminiCoupon}
                     userNote={userNotes[m.id] ?? ''}
                     onUpdateNote={onUpdateNote}
                     onUpdateSquadInfo={onUpdateSquadInfo}
@@ -692,22 +700,22 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={onResetFilters}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-white/95 hover:bg-white text-slate-800 border border-white/50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-white/95 hover:bg-white text-slate-800 border border-white/50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Filtreleri Sıfırla</span>
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Sıfırla</span>
                 </button>
                 <button
                   type="button"
                   onClick={onRunGenerate}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs sm:text-sm font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-[11px] font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <Zap className="w-4 h-4" />
-                  <span>Filtrele &amp; Kolon Üret</span>
+                  <Zap className="w-3.5 h-3.5" />
+                  <span>Filtrele &amp; Üret</span>
                 </button>
               </div>
             </div>
@@ -715,15 +723,15 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
 
           <div className="p-5 space-y-5">
             {/* Presets Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-semibold text-slate-600 mr-1">Hazır Şablonlar:</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-200">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-slate-600 mr-1">Şablonlar:</span>
                 {BUILTIN_PRESETS.map((p) => (
                   <button
                     key={p.id}
                     type="button"
                     onClick={() => onApplyPreset(p)}
-                    className="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    className="px-2 py-1 rounded-md text-[11px] font-medium bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     {p.name}
                   </button>
@@ -731,12 +739,12 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                 {customPresets.map((cp) => (
                   <div
                     key={cp.id}
-                    className="inline-flex items-center rounded-lg bg-emerald-50 border border-emerald-200 overflow-hidden"
+                    className="inline-flex items-center rounded-md bg-emerald-50 border border-emerald-200 overflow-hidden"
                   >
                     <button
                       type="button"
                       onClick={() => onApplyPreset(cp)}
-                      className="px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 transition-colors whitespace-nowrap cursor-pointer"
+                      className="px-2 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 transition-colors whitespace-nowrap cursor-pointer"
                     >
                       {cp.name}
                     </button>
@@ -744,7 +752,7 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                       type="button"
                       onClick={() => onDeletePreset(cp.id)}
                       aria-label={`${cp.name} şablonunu sil`}
-                      className="px-2 py-1.5 text-slate-500 hover:text-rose-600 hover:bg-emerald-100 transition-colors cursor-pointer"
+                      className="px-1.5 py-1 text-slate-500 hover:text-rose-600 hover:bg-emerald-100 transition-colors cursor-pointer"
                     >
                       <Trash2 className="w-3 h-3" />
                     </button>
@@ -754,23 +762,23 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
               <button
                 type="button"
                 onClick={onSavePreset}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <Save className="w-3.5 h-3.5" />
+                <Save className="w-3 h-3" />
                 <span>Şablon Kaydet</span>
               </button>
             </div>
 
             {/* System Mode Bar */}
-            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-xs font-semibold text-slate-600 mr-2">Sistem Modu:</span>
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-1">
+                <span className="text-[11px] font-semibold text-slate-600 mr-1.5">Sistem Modu:</span>
                 {SYSTEM_MODES.map((sm) => (
                   <button
                     key={sm.id}
                     type="button"
                     onClick={() => onChangeSystemMode(sm.id)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`px-2 py-1 rounded-md text-[11px] font-semibold border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       systemMode === sm.id
                         ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
                         : 'bg-white text-slate-700 border-slate-200 hover:border-slate-400'
@@ -780,7 +788,7 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                   </button>
                 ))}
               </div>
-              <p className="text-xs text-slate-600">
+              <p className="text-[11px] text-slate-600">
                 {SYSTEM_MODES.find((s) => s.id === systemMode)?.desc}
               </p>
             </div>
@@ -1018,14 +1026,14 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <input
                     type="text"
                     value={couponNameInput}
                     onChange={(e) => setCouponNameInput(e.target.value)}
-                    placeholder="Kupon adı (ör. Sürpriz Sistem)"
+                    placeholder="Kupon adı"
                     aria-label="Kaydedilecek kupon adı"
-                    className="w-48 px-3 py-2 rounded-lg text-xs bg-white border border-slate-300 text-slate-900 placeholder-slate-400 focus:border-emerald-600 focus:outline-none"
+                    className="w-36 px-2.5 py-1.5 rounded-lg text-[11px] bg-white border border-slate-300 text-slate-900 placeholder-slate-400 focus:border-emerald-600 focus:outline-none"
                   />
                   <button
                     type="button"
@@ -1033,9 +1041,9 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                       onSaveCoupon(couponNameInput.trim() || 'Oynanan Kupon', generation.columns, true);
                       if (generation.columns.length > 0) setCouponNameInput('');
                     }}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <CheckCircle2 className="w-3 h-3" />
                     <span>Gerçekten Oynadım</span>
                   </button>
                   <button
@@ -1044,25 +1052,25 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                       onSaveCoupon(couponNameInput.trim() || 'Taslak Kupon', generation.columns, false);
                       if (generation.columns.length > 0) setCouponNameInput('');
                     }}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <Save className="w-3.5 h-3.5" />
+                    <Save className="w-3 h-3" />
                     <span>Taslak Kaydet</span>
                   </button>
                   <button
                     type="button"
                     onClick={onOpenPacker}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <Layers className="w-3.5 h-3.5" />
+                    <Layers className="w-3 h-3" />
                     <span>Siteye Kolay Giriş</span>
                   </button>
                   <button
                     type="button"
                     onClick={handleCopyColumns}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-medium bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <Copy className="w-3.5 h-3.5" />
+                    <Copy className="w-3 h-3" />
                     <span>Kopyala</span>
                   </button>
                 </div>

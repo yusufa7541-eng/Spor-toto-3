@@ -240,12 +240,12 @@ export const PlayedTab: React.FC<PlayedTabProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200 text-[11px]">
               <button
                 type="button"
                 onClick={() => setShowOnlyPlayed(true)}
-                className={`px-3 py-1.5 rounded-md font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-2 py-1 rounded-md font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   showOnlyPlayed
                     ? 'bg-emerald-600 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -256,7 +256,7 @@ export const PlayedTab: React.FC<PlayedTabProps> = ({
               <button
                 type="button"
                 onClick={() => setShowOnlyPlayed(false)}
-                className={`px-3 py-1.5 rounded-md font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-2 py-1 rounded-md font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   !showOnlyPlayed
                     ? 'bg-emerald-600 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -308,7 +308,7 @@ export const PlayedTab: React.FC<PlayedTabProps> = ({
             </strong>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             {activeCoupon && activeCoupon.columns.length > 0 && (
               <button
                 type="button"
@@ -320,9 +320,9 @@ export const PlayedTab: React.FC<PlayedTabProps> = ({
                     activeCoupon.unitPrice || 10
                   )
                 }
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <Layers className="w-3.5 h-3.5" />
+                <Layers className="w-3 h-3" />
                 <span>Siteye Kolay Giriş</span>
               </button>
             )}
@@ -344,22 +344,22 @@ export const PlayedTab: React.FC<PlayedTabProps> = ({
                       onChange={(e) => setEditTitle(e.target.value)}
                       placeholder="Yeni kupon adı"
                       autoFocus
-                      className="w-40 px-2.5 py-1.5 rounded-lg text-xs bg-white border border-emerald-600 text-slate-900 focus:outline-none"
+                      className="w-36 px-2 py-1 rounded-lg text-[11px] bg-white border border-emerald-600 text-slate-900 focus:outline-none"
                     />
                     <button
                       type="submit"
                       aria-label="İsmi kaydet"
-                      className="p-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
+                      className="p-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
                     >
-                      <Check className="w-3.5 h-3.5" />
+                      <Check className="w-3 h-3" />
                     </button>
                     <button
                       type="button"
                       onClick={() => setEditingId(null)}
                       aria-label="İptal"
-                      className="p-2 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 cursor-pointer"
+                      className="p-1.5 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 cursor-pointer"
                     >
-                      <X className="w-3.5 h-3.5" />
+                      <X className="w-3 h-3" />
                     </button>
                   </form>
                 ) : (
@@ -369,26 +369,26 @@ export const PlayedTab: React.FC<PlayedTabProps> = ({
                       setEditingId(activeCoupon.id);
                       setEditTitle(activeCoupon.name.replace(/\s*\([^)]*\)\s*$/, '').trim());
                     }}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <Pencil className="w-3.5 h-3.5" />
+                    <Pencil className="w-3 h-3" />
                     <span>Adını Değiştir</span>
                   </button>
                 )}
                 <button
                   type="button"
                   onClick={() => onToggleStatus(activeCoupon.id)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <RefreshCw className="w-3.5 h-3.5" />
+                  <RefreshCw className="w-3 h-3" />
                   <span>{activeCoupon.isPlayed ? 'Taslağa Al' : 'Oynandı İşaretle'}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => onDeleteCoupon(activeCoupon.id)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white hover:bg-rose-50 text-rose-600 border border-slate-300 hover:border-rose-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-white hover:bg-rose-50 text-rose-600 border border-slate-300 hover:border-rose-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  <Trash2 className="w-3 h-3" />
                   <span>Kuponu Sil</span>
                 </button>
               </>
@@ -397,10 +397,10 @@ export const PlayedTab: React.FC<PlayedTabProps> = ({
             <button
               type="button"
               onClick={() => onDedupeCoupons(showOnlyPlayed)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Scissors className="w-3.5 h-3.5" />
-              <span>Çakışan Kolonları Temizle</span>
+              <Scissors className="w-3 h-3" />
+              <span>Çakışanları Temizle</span>
             </button>
 
             <button
@@ -412,9 +412,9 @@ export const PlayedTab: React.FC<PlayedTabProps> = ({
                   activeCoupon?.isPlayed ?? true
                 )
               }
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Archive className="w-3.5 h-3.5" />
+              <Archive className="w-3 h-3" />
               <span>Haftayı Arşivle</span>
             </button>
           </div>

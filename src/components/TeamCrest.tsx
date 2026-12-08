@@ -1,156 +1,213 @@
-import React, { useId } from 'react';
+import React, { useEffect, useState } from 'react';
 
 interface TeamCrestProps {
   name: string;
   size?: 'xs' | 'sm' | 'md' | 'lg';
 }
 
-interface CrestStyle {
-  primary: string;
-  secondary: string;
-  text: string;
-  pattern: 'stripes' | 'halves' | 'sash' | 'hoops';
-  abbr: string;
+function normalizeClubKey(name: string): string {
+  return (name || '')
+    .toLowerCase()
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ı/g, 'i')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
-const TEAM_CRESTS: Array<{ match: string[]; style: Omit<CrestStyle, 'abbr'> & { abbr?: string } }> = [
-  {
-    match: ['galatasaray'],
-    style: { primary: '#b91c1c', secondary: '#f59e0b', text: '#ffffff', pattern: 'halves', abbr: 'GS' }
-  },
-  {
-    match: ['fenerbahçe', 'fenerbahce'],
-    style: { primary: '#1e3a8a', secondary: '#facc15', text: '#ffffff', pattern: 'stripes', abbr: 'FB' }
-  },
-  {
-    match: ['beşiktaş', 'besiktas'],
-    style: { primary: '#111827', secondary: '#f8fafc', text: '#ffffff', pattern: 'stripes', abbr: 'BJK' }
-  },
-  {
-    match: ['trabzon'],
-    style: { primary: '#7f1d1d', secondary: '#38bdf8', text: '#ffffff', pattern: 'halves', abbr: 'TS' }
-  },
-  {
-    match: ['başakşehir', 'basaksehir'],
-    style: { primary: '#ea580c', secondary: '#1e3a8a', text: '#ffffff', pattern: 'sash', abbr: 'BFK' }
-  },
-  {
-    match: ['samsun'],
-    style: { primary: '#dc2626', secondary: '#f8fafc', text: '#ffffff', pattern: 'stripes', abbr: 'SAM' }
-  },
-  {
-    match: ['göztepe', 'goztepe'],
-    style: { primary: '#dc2626', secondary: '#facc15', text: '#ffffff', pattern: 'halves', abbr: 'GÖZ' }
-  },
-  {
-    match: ['kocaeli'],
-    style: { primary: '#15803d', secondary: '#111827', text: '#ffffff', pattern: 'stripes', abbr: 'KS' }
-  },
-  {
-    match: ['kasımpaşa', 'kasimpasa'],
-    style: { primary: '#1d4ed8', secondary: '#f8fafc', text: '#ffffff', pattern: 'stripes', abbr: 'KAS' }
-  },
-  {
-    match: ['konya'],
-    style: { primary: '#15803d', secondary: '#f8fafc', text: '#ffffff', pattern: 'stripes', abbr: 'KON' }
-  },
-  {
-    match: ['antalya'],
-    style: { primary: '#dc2626', secondary: '#f8fafc', text: '#ffffff', pattern: 'hoops', abbr: 'ANT' }
-  },
-  {
-    match: ['alanya'],
-    style: { primary: '#ea580c', secondary: '#16a34a', text: '#ffffff', pattern: 'halves', abbr: 'ALN' }
-  },
-  {
-    match: ['rize'],
-    style: { primary: '#15803d', secondary: '#2563eb', text: '#ffffff', pattern: 'stripes', abbr: 'RİZ' }
-  },
-  {
-    match: ['gaziantep'],
-    style: { primary: '#dc2626', secondary: '#111827', text: '#ffffff', pattern: 'stripes', abbr: 'GFK' }
-  },
-  {
-    match: ['kayseri'],
-    style: { primary: '#dc2626', secondary: '#facc15', text: '#ffffff', pattern: 'hoops', abbr: 'KYS' }
-  },
-  {
-    match: ['eyüp', 'eyup'],
-    style: { primary: '#6d28d9', secondary: '#facc15', text: '#ffffff', pattern: 'sash', abbr: 'EYP' }
-  },
-  {
-    match: ['gençlerbirliği', 'genclerbirligi'],
-    style: { primary: '#dc2626', secondary: '#111827', text: '#ffffff', pattern: 'stripes', abbr: 'GB' }
-  },
-  {
-    match: ['barcelona'],
-    style: { primary: '#1d4ed8', secondary: '#be123c', text: '#ffffff', pattern: 'stripes', abbr: 'FCB' }
-  },
-  {
-    match: ['real madrid'],
-    style: { primary: '#f8fafc', secondary: '#d97706', text: '#0f172a', pattern: 'sash', abbr: 'RM' }
-  },
-  {
-    match: ['atletico'],
-    style: { primary: '#dc2626', secondary: '#f8fafc', text: '#ffffff', pattern: 'stripes', abbr: 'ATM' }
-  },
-  {
-    match: ['manchester city', 'man city', 'napoli', 'marseille', 'marsilya', 'lazio'],
-    style: { primary: '#0284c7', secondary: '#e0f2fe', text: '#ffffff', pattern: 'sash', abbr: undefined }
-  },
-  {
-    match: ['arsenal', 'liverpool', 'manchester united', 'man utd', 'bayern', 'benfica', 'ajax', 'sevilla'],
-    style: { primary: '#dc2626', secondary: '#b91c1c', text: '#ffffff', pattern: 'halves', abbr: undefined }
-  },
-  {
-    match: ['dortmund'],
-    style: { primary: '#facc15', secondary: '#111827', text: '#111827', pattern: 'stripes', abbr: 'BVB' }
-  },
-  {
-    match: ['inter', 'chelsea', 'porto', 'everton', 'leicester'],
-    style: { primary: '#1d4ed8', secondary: '#1e293b', text: '#ffffff', pattern: 'stripes', abbr: undefined }
-  },
-  {
-    match: ['juventus', 'newcastle', 'udinese'],
-    style: { primary: '#0f172a', secondary: '#f1f5f9', text: '#ffffff', pattern: 'stripes', abbr: undefined }
-  },
-  {
-    match: ['milan'],
-    style: { primary: '#dc2626', secondary: '#111827', text: '#ffffff', pattern: 'stripes', abbr: 'ACM' }
-  },
-  {
-    match: ['paris', 'psg', 'lyon'],
-    style: { primary: '#1e3a8a', secondary: '#dc2626', text: '#ffffff', pattern: 'halves', abbr: undefined }
-  },
-  {
-    match: ['roma'],
-    style: { primary: '#991b1b', secondary: '#f59e0b', text: '#ffffff', pattern: 'hoops', abbr: 'ASR' }
-  },
-  {
-    match: ['tottenham', 'spurs', 'valencia', 'frankfurt'],
-    style: { primary: '#f1f5f9', secondary: '#1e293b', text: '#0f172a', pattern: 'sash', abbr: undefined }
-  },
-  {
-    match: ['sporting', 'betis', 'celtic', 'werder', 'wolfsburg'],
-    style: { primary: '#15803d', secondary: '#dcfce7', text: '#ffffff', pattern: 'hoops', abbr: undefined }
-  }
+// Verified official club IDs on ESPN CDN (https://a.espncdn.com/i/teamlogos/soccer/500/{id}.png)
+const OFFICIAL_ESPN_TEAM_IDS: Array<[string[], string]> = [
+  // Türkiye Süper Lig & 1. Lig
+  [['galatasaray'], '432'],
+  [['fenerbahce'], '436'],
+  [['besiktas'], '1895'],
+  [['trabzonspor', 'trabzon'], '997'],
+  [['basaksehir', 'istanbul basaksehir'], '7914'],
+  [['samsunspor', 'samsun'], '11429'],
+  [['goztepe'], '789'],
+  [['kocaelispor', 'kocaeli'], '995'],
+  [['kasimpasa'], '6870'],
+  [['konyaspor', 'konya'], '7648'],
+  [['antalyaspor', 'antalya'], '3794'],
+  [['alanyaspor', 'alanya'], '9078'],
+  [['rizespor', 'caykur rizespor', 'rize'], '7656'],
+  [['gaziantep'], '20070'],
+  [['kayserispor', 'kayseri'], '3643'],
+  [['eyupspor', 'eyup'], '20729'],
+  [['genclerbirligi'], '996'],
+  [['karagumruk', 'fatih karagumruk'], '20736'],
+  [['sivasspor', 'sivas'], '3691'],
+  [['hatayspor', 'hatay'], '20737'],
+  [['adana demirspor'], '20765'],
+  [['bodrum'], '22321'],
+  [['pendikspor', 'pendik'], '9104'],
+  [['ankaragucu'], '2429'],
+  [['amed'], '132335'],
+
+  // Premier League
+  [['arsenal'], '359'],
+  [['aston villa'], '362'],
+  [['brighton'], '331'],
+  [['chelsea'], '363'],
+  [['everton'], '368'],
+  [['liverpool'], '364'],
+  [['manchester city', 'man city'], '382'],
+  [['manchester united', 'man utd'], '360'],
+  [['newcastle'], '361'],
+  [['tottenham', 'spurs'], '367'],
+  [['west ham'], '371'],
+  [['nottingham'], '393'],
+  [['fulham'], '370'],
+  [['crystal palace'], '384'],
+  [['brentford'], '337'],
+  [['bournemouth'], '349'],
+  [['wolves', 'wolverhampton'], '380'],
+  [['leicester'], '375'],
+
+  // La Liga
+  [['barcelona'], '83'],
+  [['real madrid'], '86'],
+  [['atletico madrid', 'atletico de madrid', 'atletico'], '1068'],
+  [['real betis', 'betis'], '244'],
+  [['real sociedad', 'sociedad'], '89'],
+  [['sevilla'], '243'],
+  [['valencia'], '94'],
+  [['villarreal'], '102'],
+  [['athletic bilbao', 'athletic club'], '93'],
+  [['girona'], '9812'],
+  [['celta'], '85'],
+  [['mallorca'], '84'],
+  [['osasuna'], '97'],
+  [['getafe'], '2922'],
+
+  // Serie A
+  [['ac milan', 'milan'], '103'],
+  [['inter', 'internazionale'], '110'],
+  [['juventus'], '111'],
+  [['napoli'], '114'],
+  [['as roma', 'roma'], '104'],
+  [['lazio'], '112'],
+  [['atalanta'], '105'],
+  [['fiorentina'], '109'],
+  [['bologna'], '107'],
+  [['como'], '2572'],
+  [['torino'], '239'],
+  [['udinese'], '118'],
+  [['genoa'], '3263'],
+
+  // Bundesliga
+  [['bayern', 'bayern munich', 'bayern munchen'], '132'],
+  [['dortmund', 'b dortmund', 'borussia dortmund'], '124'],
+  [['bayer leverkusen', 'leverkusen'], '131'],
+  [['leipzig', 'rb leipzig'], '11420'],
+  [['eintracht frankfurt', 'frankfurt'], '125'],
+  [['stuttgart', 'vfb stuttgart'], '134'],
+  [['freiburg', 'sc freiburg'], '126'],
+  [['wolfsburg'], '138'],
+  [['werder bremen', 'werder'], '137'],
+  [['hoffenheim'], '7911'],
+  [['borussia monchengladbach', 'gladbach'], '268'],
+
+  // Ligue 1
+  [['paris saint germain', 'psg', 'paris sg'], '160'],
+  [['paris fc'], '6851'],
+  [['monaco', 'as monaco'], '174'],
+  [['marseille', 'marsilya'], '176'],
+  [['lyon', 'olympique lyonnais'], '167'],
+  [['lille'], '166'],
+  [['nice'], '2502'],
+  [['lens'], '175'],
+  [['rennes'], '169'],
+  [['strasbourg'], '180'],
+
+  // Portekiz, Hollanda, Belçika, İskoçya, Yunanistan, Avusturya & Diğer Avrupa
+  [['benfica'], '1929'],
+  [['porto', 'fc porto'], '437'],
+  [['sporting lizbon', 'sporting cp', 'sporting lisbon', 'sporting'], '2250'],
+  [['braga'], '2994'],
+  [['ajax'], '139'],
+  [['feyenoord'], '142'],
+  [['psv', 'psv eindhoven'], '148'],
+  [['az alkmaar', 'alkmaar'], '140'],
+  [['twente'], '152'],
+  [['club brugge'], '570'],
+  [['cercle brugge'], '3610'],
+  [['anderlecht'], '441'],
+  [['genk', 'racing genk'], '938'],
+  [['union st gilloise', 'union saint gilloise'], '5807'],
+  [['celtic'], '256'],
+  [['rangers'], '257'],
+  [['aek athens', 'aek'], '887'],
+  [['olympiacos', 'olympiakos'], '435'],
+  [['paok'], '605'],
+  [['panathinaikos'], '443'],
+  [['lask', 'lask linz'], '4411'],
+  [['salzburg', 'rb salzburg'], '2790'],
+  [['sturm graz'], '3746'],
+  [['slavia prague', 'slavia prag'], '494'],
+  [['sparta prague', 'sparta prag'], '497'],
+  [['shakhtar', 'shakhtar donetsk'], '493'],
+  [['dynamo kyiv', 'dinamo kiev'], '440'],
+  [['dinamo zagreb'], '597'],
+  [['bodo glimt', 'bodo'], '2986']
 ];
 
-const FALLBACK_PALETTES: Array<Omit<CrestStyle, 'abbr'>> = [
-  { primary: '#059669', secondary: '#065f46', text: '#ffffff', pattern: 'halves' },
-  { primary: '#2563eb', secondary: '#1e40af', text: '#ffffff', pattern: 'stripes' },
-  { primary: '#d97706', secondary: '#92400e', text: '#ffffff', pattern: 'sash' },
-  { primary: '#dc2626', secondary: '#991b1b', text: '#ffffff', pattern: 'hoops' },
-  { primary: '#0f766e', secondary: '#115e59', text: '#ffffff', pattern: 'halves' },
-  { primary: '#4f46e5', secondary: '#312e81', text: '#ffffff', pattern: 'stripes' }
-];
+function resolveStaticLogoUrl(name: string): string | null {
+  const norm = normalizeClubKey(name);
+  if (!norm) return null;
+  for (const [aliases, id] of OFFICIAL_ESPN_TEAM_IDS) {
+    for (const alias of aliases) {
+      if (norm === alias || norm.includes(alias)) {
+        return `https://a.espncdn.com/i/teamlogos/soccer/500/${id}.png`;
+      }
+    }
+  }
+  return null;
+}
+
+const dynamicLogoMemory = new Map<string, string | null>();
+const dynamicLogoInFlight = new Map<string, Promise<string | null>>();
+
+function fetchDynamicLogo(name: string): Promise<string | null> {
+  const key = normalizeClubKey(name);
+  if (!key) return Promise.resolve(null);
+  if (dynamicLogoMemory.has(key)) {
+    return Promise.resolve(dynamicLogoMemory.get(key) ?? null);
+  }
+  const existing = dynamicLogoInFlight.get(key);
+  if (existing) return existing;
+
+  const p = fetch(`/api/team-logo?name=${encodeURIComponent(name)}`)
+    .then(async (r) => {
+      if (!r.ok) return null;
+      const data = (await r.json()) as { logoUrl?: string | null };
+      const url = typeof data?.logoUrl === 'string' && data.logoUrl ? data.logoUrl : null;
+      dynamicLogoMemory.set(key, url);
+      return url;
+    })
+    .catch(() => null)
+    .finally(() => {
+      dynamicLogoInFlight.delete(key);
+    });
+
+  dynamicLogoInFlight.set(key, p);
+  return p;
+}
 
 function computeAbbr(name: string): string {
   const words = (name || 'TK')
     .replace(/[^\p{L}\s]/gu, ' ')
     .trim()
     .split(/\s+/)
-    .filter((w) => w.length > 0 && !['fc', 'sk', 'fk', 'as', 'ac', 'sc', 'rc', 'cf', 'sd', 'ud', 'cd'].includes(w.toLowerCase()));
+    .filter(
+      (w) =>
+        w.length > 0 &&
+        !['fc', 'sk', 'fk', 'as', 'ac', 'sc', 'rc', 'cf', 'sd', 'ud', 'cd'].includes(w.toLowerCase())
+    );
   if (words.length >= 2) {
     return `${words[0][0]}${words[1][0]}`.toLocaleUpperCase('tr-TR');
   }
@@ -158,114 +215,61 @@ function computeAbbr(name: string): string {
   return clean.slice(0, 2).toLocaleUpperCase('tr-TR') || 'TK';
 }
 
-function resolveCrestStyle(name: string): CrestStyle {
-  const low = (name || '').toLowerCase();
-  for (const item of TEAM_CRESTS) {
-    if (item.match.some((kw) => low.includes(kw))) {
-      return {
-        primary: item.style.primary,
-        secondary: item.style.secondary,
-        text: item.style.text,
-        pattern: item.style.pattern,
-        abbr: item.style.abbr || computeAbbr(name)
-      };
-    }
-  }
-  let hash = 0;
-  for (let i = 0; i < low.length; i++) {
-    hash = (hash * 31 + low.charCodeAt(i)) >>> 0;
-  }
-  const pal = FALLBACK_PALETTES[hash % FALLBACK_PALETTES.length];
-  return {
-    ...pal,
-    abbr: computeAbbr(name)
-  };
-}
-
 export const TeamCrest: React.FC<TeamCrestProps> = ({ name, size = 'md' }) => {
-  const clipId = useId();
-  const style = resolveCrestStyle(name);
+  const staticUrl = resolveStaticLogoUrl(name);
+  const [dynamicUrl, setDynamicUrl] = useState<string | null>(
+    () => dynamicLogoMemory.get(normalizeClubKey(name)) ?? null
+  );
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+    if (staticUrl) return;
+    let active = true;
+    fetchDynamicLogo(name).then((url) => {
+      if (active && url) setDynamicUrl(url);
+    });
+    return () => {
+      active = false;
+    };
+  }, [name, staticUrl]);
+
+  const logoUrl = staticUrl || dynamicUrl;
 
   const dims =
     size === 'lg'
-      ? 'w-10 h-11'
+      ? 'w-10 h-10'
       : size === 'md'
-        ? 'w-8 h-9'
+        ? 'w-8 h-8'
         : size === 'sm'
-          ? 'w-6 h-7'
+          ? 'w-6 h-6'
           : 'w-5 h-5';
 
-  const fontSize =
-    style.abbr.length >= 3
-      ? size === 'xs'
-        ? '8.5'
-        : '9.5'
-      : size === 'xs'
-        ? '10'
-        : '11';
+  if (logoUrl && !imgFailed) {
+    return (
+      <span
+        title={name}
+        className={`${dims} inline-flex items-center justify-center shrink-0 select-none`}
+      >
+        <img
+          src={logoUrl}
+          alt={`${name} arması`}
+          referrerPolicy="no-referrer"
+          loading="lazy"
+          onError={() => setImgFailed(true)}
+          className="w-full h-full object-contain drop-shadow-2xs"
+        />
+      </span>
+    );
+  }
 
   return (
     <span
       aria-hidden="true"
       title={name}
-      className={`${dims} inline-flex items-center justify-center shrink-0 select-none drop-shadow-xs`}
+      className={`${dims} inline-flex items-center justify-center shrink-0 rounded-full bg-slate-100 border border-slate-300 text-[9px] font-mono font-bold text-slate-700 select-none`}
     >
-      <svg viewBox="0 0 32 36" className="w-full h-full overflow-visible">
-        <defs>
-          <clipPath id={clipId}>
-            <path d="M16 2 L29 6.2 V16.5 C29 24.8 23.4 31.3 16 34.5 C8.6 31.3 3 24.8 3 16.5 V6.2 Z" />
-          </clipPath>
-        </defs>
-
-        <g clipPath={`url(#${clipId})`}>
-          <rect x="0" y="0" width="32" height="36" fill={style.primary} />
-          {style.pattern === 'stripes' && (
-            <>
-              <rect x="7" y="0" width="5" height="36" fill={style.secondary} opacity="0.88" />
-              <rect x="19" y="0" width="5" height="36" fill={style.secondary} opacity="0.88" />
-            </>
-          )}
-          {style.pattern === 'halves' && (
-            <rect x="16" y="0" width="16" height="36" fill={style.secondary} opacity="0.9" />
-          )}
-          {style.pattern === 'sash' && (
-            <polygon points="-4,26 26,-4 36,6 6,36" fill={style.secondary} opacity="0.85" />
-          )}
-          {style.pattern === 'hoops' && (
-            <>
-              <rect x="0" y="9" width="32" height="6" fill={style.secondary} opacity="0.88" />
-              <rect x="0" y="21" width="32" height="6" fill={style.secondary} opacity="0.88" />
-            </>
-          )}
-          <rect x="3" y="10.5" width="26" height="14" rx="2" fill="rgba(15, 23, 42, 0.45)" />
-        </g>
-
-        <path
-          d="M16 2 L29 6.2 V16.5 C29 24.8 23.4 31.3 16 34.5 C8.6 31.3 3 24.8 3 16.5 V6.2 Z"
-          fill="none"
-          stroke="rgba(15, 23, 42, 0.25)"
-          strokeWidth="1.6"
-        />
-        <path
-          d="M16 3.2 L27.6 7 V16.4 C27.6 24 22.5 30 16 33 C9.5 30 4.4 24 4.4 16.4 V7 Z"
-          fill="none"
-          stroke="rgba(255, 255, 255, 0.65)"
-          strokeWidth="0.9"
-        />
-
-        <text
-          x="16"
-          y="21"
-          textAnchor="middle"
-          fill="#ffffff"
-          fontSize={fontSize}
-          fontWeight="800"
-          fontFamily="Plus Jakarta Sans, system-ui, sans-serif"
-          letterSpacing="-0.3"
-        >
-          {style.abbr}
-        </text>
-      </svg>
+      {computeAbbr(name)}
     </span>
   );
 };

@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Check, ExternalLink, Pencil, RefreshCw, ShieldAlert, TrendingUp, Users } from 'lucide-react';
 import { getBlendedWeights } from '../engine/totoEngine';
-import { FormResult, MatchItem, YouTubeChannel } from '../types/toto';
+import { FormResult, GeminiCouponData, MatchItem, YouTubeChannel } from '../types/toto';
 import { TeamCrest } from './TeamCrest';
 
 interface MatchAnalysisPaneProps {
   match: MatchItem;
   ytChannels: YouTubeChannel[];
+  geminiCoupon?: GeminiCouponData | null;
   userNote: string;
   onUpdateNote: (matchId: number, note: string) => void;
   onUpdateSquadInfo?: (
@@ -57,9 +58,86 @@ function isGenericPlaceholder(txt?: string): boolean {
   return GENERIC_PLACEHOLDERS.some((p) => low.includes(p));
 }
 
+function isNoisyOrPublicVoteNote(txt?: string): boolean {
+  if (!txt || !txt.trim()) return true;
+  if (isGenericPlaceholder(txt)) return true;
+  const low = txt.trim().toLowerCase();
+  if (
+    low.includes('halkoyu') ||
+    low.includes('halk oylama') ||
+    low.includes('oynanma oran') ||
+    low.includes('oy aldı') ||
+    /%\s*\d+\s+(ile\s+favori|ile\s+önde|oynanma|halk)/i.test(low)
+  ) {
+    return true;
+  }
+  if (
+    low.includes(' - ') &&
+    (low.includes('haberi') ||
+      low.includes('son dakika') ||
+      low.includes('canlı izle') ||
+      low.includes('saat kaçta') ||
+      low.includes('hangi kanalda') ||
+      low.includes('maçı ne zaman') ||
+      low.includes(' | '))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function normTeamToken(name: string): string {
+  return (name || '')
+    .toLowerCase()
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ı/g, 'i')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .replace(/[^a-z0-9]/g, '');
+}
+
+function findGeminiAnalysisForMatch(
+  match: MatchItem,
+  geminiCoupon?: GeminiCouponData | null
+): { notes: string[]; fromGemini: boolean } {
+  if (!geminiCoupon?.matches?.length) {
+    return { notes: [], fromGemini: false };
+  }
+  const hNorm = normTeamToken(match.home);
+  const aNorm = normTeamToken(match.away);
+  let found = geminiCoupon.matches.find((gm) => {
+    const gh = normTeamToken(gm.home);
+    const ga = normTeamToken(gm.away);
+    return (
+      (gh && hNorm && (gh.includes(hNorm) || hNorm.includes(gh))) &&
+      (ga && aNorm && (ga.includes(aNorm) || aNorm.includes(ga)))
+    );
+  });
+  if (!found) {
+    found = geminiCoupon.matches.find((gm) => gm.id === match.id);
+  }
+  if (!found) {
+    return { notes: [], fromGemini: false };
+  }
+  const rawList =
+    found.analysis && found.analysis.length > 0
+      ? found.analysis
+      : found.reason
+        ? [found.reason]
+        : [];
+  const cleaned = rawList.filter((item) => !isNoisyOrPublicVoteNote(item));
+  return {
+    notes: cleaned.length > 0 ? cleaned : rawList.filter((x) => x.trim().length > 0),
+    fromGemini: true
+  };
+}
+
 export const MatchAnalysisPane: React.FC<MatchAnalysisPaneProps> = ({
   match,
   ytChannels,
+  geminiCoupon = null,
   userNote,
   onUpdateNote,
   onUpdateSquadInfo,
@@ -67,7 +145,7 @@ export const MatchAnalysisPane: React.FC<MatchAnalysisPaneProps> = ({
   isRefreshingIntel = false,
   compact = false
 }) => {
-  const evalData = getBlendedWeights(match, ytChannels);
+  const evalData = getBlendedWeights(match, ytChannels, geminiCoupon);
   const sofaQuery = encodeURIComponent(`${match.home} ${match.away}`);
   const cleanMissingHome = isGenericPlaceholder(match.missing?.home) ? '' : (match.missing?.home ?? '');
   const cleanMissingAway = isGenericPlaceholder(match.missing?.away) ? '' : (match.missing?.away ?? '');
@@ -146,7 +224,8 @@ export const MatchAnalysisPane: React.FC<MatchAnalysisPaneProps> = ({
             Halkoyu vs. Model Ağırlığı
           </span>
           <span className="text-[11px] text-slate-500 tabular-nums">
-            {evalData.activeCh > 0 ? `${evalData.activeCh} YouTube kanalı dahil` : 'Halkoyu + Form'}
+            {geminiCoupon ? 'Gemini + ' : ''}
+            {evalData.activeCh > 0 ? `${evalData.activeCh} YouTube kanalı dahil` : 'Halkoyu + Form + Sakatlık'}
           </span>
         </div>
 
@@ -168,7 +247,7 @@ export const MatchAnalysisPane: React.FC<MatchAnalysisPaneProps> = ({
         {/* Blended model % bar */}
         <div className="space-y-1">
           <div className="flex justify-between text-[11px] text-slate-700 tabular-nums">
-            <span>Karma Model (Form + YouTube)</span>
+            <span>Karma Model (%40 Gemini · %20 Halk · %20 YT · %15 Form · %5 Sakatlık)</span>
             <span className="font-mono font-semibold text-emerald-700">
               1: %{evalData.weights['1']} · X: %{evalData.weights.X} · 2: %{evalData.weights['2']}
             </span>
@@ -346,16 +425,29 @@ export const MatchAnalysisPane: React.FC<MatchAnalysisPaneProps> = ({
         )}
       </div>
 
-      {/* Highlights & Tactical Note */}
+      {/* Gemini Match Analysis & Tactical Highlights (no news headlines or public-vote repetition) */}
       {(() => {
-        const rawNotes =
+        const geminiRes = findGeminiAnalysisForMatch(match, geminiCoupon);
+        const fallbackRaw =
           match.highlights && match.highlights.length > 0 ? match.highlights : [match.note];
-        const cleanNotes = rawNotes.filter((h): h is string => !isGenericPlaceholder(h));
+        const fallbackClean = fallbackRaw.filter((h): h is string => !isNoisyOrPublicVoteNote(h));
+        const cleanNotes = geminiRes.notes.length > 0 ? geminiRes.notes : fallbackClean;
+        const isGemini = geminiRes.fromGemini && geminiRes.notes.length > 0;
+
         if (cleanNotes.length === 0 && !evalData.ytText) return null;
         return (
           <div className="space-y-2 pt-2 border-t border-slate-200">
-            <div className="text-xs font-semibold text-slate-800">Maç Notları &amp; Öne Çıkanlar</div>
-            {cleanNotes.length > 0 && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-800">
+                {isGemini ? 'Gemini Maç Analizi' : 'Maç Analizi & Öne Çıkanlar'}
+              </span>
+              {isGemini && (
+                <span className="text-[10px] font-semibold text-emerald-700">
+                  Gemini Kuponu ile güncel
+                </span>
+              )}
+            </div>
+            {cleanNotes.length > 0 ? (
               <ul className="space-y-1.5 text-xs text-slate-700 leading-relaxed">
                 {cleanNotes.map((h, idx) => (
                   <li key={idx} className="flex items-start gap-2">
@@ -366,6 +458,10 @@ export const MatchAnalysisPane: React.FC<MatchAnalysisPaneProps> = ({
                   </li>
                 ))}
               </ul>
+            ) : (
+              <p className="text-[11px] text-slate-500">
+                Gemini Kuponu oluşturulduğunda bu maçın güncel Gemini analizi otomatik eklenir.
+              </p>
             )}
             {evalData.ytText && (
               <p className="text-xs text-slate-500 pt-1">

@@ -4,12 +4,14 @@ import {
   Bot,
   CalendarDays,
   ListChecks,
+  Sparkles,
   Ticket,
   Tv,
   Upload
 } from 'lucide-react';
 import { AiCouponTab } from './components/AiCouponTab';
 import { BulletinTab } from './components/BulletinTab';
+import { GeminiCouponTab } from './components/GeminiCouponTab';
 import { HistoryTab } from './components/HistoryTab';
 import { ImportBulletinModal, PackerModal } from './components/Modals';
 import { PlayedTab } from './components/PlayedTab';
@@ -34,6 +36,7 @@ import {
   FilterConfig,
   FilterPreset,
   FormResult,
+  GeminiCouponData,
   HistoryWeek,
   Last5Item,
   LiveMatchStatus,
@@ -59,7 +62,8 @@ const STORAGE_KEYS = {
   ytChannels: 'st_v3_yt_channels',
   matchResults: 'st_v3_match_results',
   matchScores: 'st_v3_match_scores',
-  aiCoupon: 'st_v3_ai_coupon'
+  aiCoupon: 'st_v3_ai_coupon',
+  geminiCoupon: 'st_v3_gemini_coupon'
 };
 
 function isMatchWindowActive(
@@ -120,7 +124,8 @@ function saveJson<T>(key: string, value: T): void {
 
 const NAV_ITEMS: { id: TabId; label: string; mobileLabel: string; icon: React.ReactNode }[] = [
   { id: 'bulletin', label: 'Bülten & Filtre', mobileLabel: 'Bülten', icon: <ListChecks className="w-4 h-4" /> },
-  { id: 'ai', label: 'YZ Kupon', mobileLabel: 'YZ Kupon', icon: <Bot className="w-4 h-4" /> },
+  { id: 'ai', label: 'YZ Kupon', mobileLabel: 'YZ', icon: <Bot className="w-4 h-4" /> },
+  { id: 'gemini', label: 'Gemini Kuponu', mobileLabel: 'Gemini', icon: <Sparkles className="w-4 h-4" /> },
   { id: 'youtube', label: 'YouTube', mobileLabel: 'YouTube', icon: <Tv className="w-4 h-4" /> },
   { id: 'played', label: 'Oynadıklarım', mobileLabel: 'Kuponlar', icon: <Ticket className="w-4 h-4" /> },
   { id: 'history', label: 'Geçmiş & Kasa', mobileLabel: 'Geçmiş', icon: <Archive className="w-4 h-4" /> }
@@ -188,6 +193,9 @@ export default function App() {
       strategy: 'balanced'
     })
   );
+  const [geminiCoupon, setGeminiCoupon] = useState<GeminiCouponData | null>(() =>
+    loadJson<GeminiCouponData | null>(STORAGE_KEYS.geminiCoupon, null)
+  );
 
   // Modals & UI feedback
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -232,6 +240,7 @@ export default function App() {
   useEffect(() => saveJson(STORAGE_KEYS.matchResults, matchResults), [matchResults]);
   useEffect(() => saveJson(STORAGE_KEYS.matchScores, matchScores), [matchScores]);
   useEffect(() => saveJson(STORAGE_KEYS.aiCoupon, aiCoupon), [aiCoupon]);
+  useEffect(() => saveJson(STORAGE_KEYS.geminiCoupon, geminiCoupon), [geminiCoupon]);
 
   const excludedColumnKeys = useMemo(() => {
     const set = new Set<string>();
@@ -252,9 +261,20 @@ export default function App() {
       customGroupIds,
       systemMode,
       ytChannels,
+      geminiCoupon,
       excludedColumnKeys
     });
-  }, [matches, selections, filters, customBanko, customGroupIds, systemMode, ytChannels, excludedColumnKeys]);
+  }, [
+    matches,
+    selections,
+    filters,
+    customBanko,
+    customGroupIds,
+    systemMode,
+    ytChannels,
+    geminiCoupon,
+    excludedColumnKeys
+  ]);
 
   // Compute AI coupon (with all 3 filter options & applied filters) on initial load if empty or missing metadata
   useEffect(() => {
@@ -262,6 +282,9 @@ export default function App() {
       (aiCoupon.columns.length === 0 ||
         !aiCoupon.stats ||
         !aiCoupon.variants ||
+        !aiCoupon.variants.g14 ||
+        !aiCoupon.variants.g13 ||
+        !aiCoupon.variants.g12 ||
         !aiCoupon.appliedFilters ||
         !aiCoupon.systemMode) &&
       matches.length === 15
@@ -269,6 +292,7 @@ export default function App() {
       const generated = buildAiCoupon({
         matches,
         ytChannels,
+        geminiCoupon,
         unitPrice,
         minTL: aiCoupon.minTL || 300,
         maxTL: aiCoupon.maxTL || 400,
@@ -279,6 +303,48 @@ export default function App() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Keep AI coupon synced with latest Gemini coupon picks (40% Gemini weighting)
+  const geminiPicksSignature = useMemo(() => {
+    if (!geminiCoupon) return '';
+    return geminiCoupon.matches
+      .map((m) => `${m.id}:${m.home}|${m.away}:${(geminiCoupon.selections[m.id] ?? m.picks).join('')}`)
+      .join(';');
+  }, [geminiCoupon]);
+
+  const prevGeminiSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (prevGeminiSigRef.current === null) {
+      prevGeminiSigRef.current = geminiPicksSignature;
+      return;
+    }
+    if (prevGeminiSigRef.current === geminiPicksSignature) return;
+    prevGeminiSigRef.current = geminiPicksSignature;
+
+    if (matches.length === 15) {
+      const synced = buildAiCoupon({
+        matches,
+        ytChannels,
+        geminiCoupon,
+        unitPrice,
+        minTL: aiCoupon.minTL || 300,
+        maxTL: aiCoupon.maxTL || 400,
+        strategy: aiCoupon.strategy || 'balanced',
+        preferredProfile: aiCoupon.activeProfile || 'wide'
+      });
+      setAiCoupon(synced);
+    }
+  }, [
+    geminiPicksSignature,
+    matches,
+    ytChannels,
+    geminiCoupon,
+    unitPrice,
+    aiCoupon.minTL,
+    aiCoupon.maxTL,
+    aiCoupon.strategy,
+    aiCoupon.activeProfile
+  ]);
 
   // Handlers
   const handleTogglePick = useCallback((matchId: number, opt: PickOption) => {
@@ -304,7 +370,7 @@ export default function App() {
   const handleSetSmartValuePicks = useCallback(() => {
     const next: Record<number, PickOption[]> = {};
     const scored = matches.map((m) => {
-      const bw = getBlendedWeights(m, ytChannels);
+      const bw = getBlendedWeights(m, ytChannels, geminiCoupon);
       const sorted = (
         [
           ['1', bw.weights['1']],
@@ -333,7 +399,7 @@ export default function App() {
 
     setSelections(next);
     showToast('Karma model ağırlığına göre 1 kapalı + 5 çifte + 9 banko dolduruldu.');
-  }, [matches, ytChannels, showToast]);
+  }, [matches, ytChannels, geminiCoupon, showToast]);
 
   const handleClearSelections = useCallback(() => {
     setSelections({});
@@ -434,6 +500,7 @@ export default function App() {
       const nextAi = buildAiCoupon({
         matches,
         ytChannels,
+        geminiCoupon,
         unitPrice,
         minTL,
         maxTL,
@@ -442,10 +509,10 @@ export default function App() {
       });
       setAiCoupon(nextAi);
       showToast(
-        `YZ 3 farklı filtre seçeneği hazırladı (seçili: ${nextAi.columns.length} kolon · ${(nextAi.columns.length * unitPrice).toLocaleString('tr-TR')} TL).`
+        `YZ 3 filtreli + 3 garantili kupon hazırladı (seçili: ${nextAi.columns.length} kolon · ${(nextAi.columns.length * unitPrice).toLocaleString('tr-TR')} TL).`
       );
     },
-    [matches, ytChannels, unitPrice, aiCoupon.activeProfile, showToast]
+    [matches, ytChannels, geminiCoupon, unitPrice, aiCoupon.activeProfile, showToast]
   );
 
   const handleSelectAiProfile = useCallback(
@@ -651,10 +718,7 @@ export default function App() {
               : '';
           const baseHighlights =
             srv.highlights && srv.highlights.length > 0 ? srv.highlights : base?.highlights ?? [];
-          const nextHighlights =
-            intel?.highlight && !baseHighlights.includes(intel.highlight)
-              ? [intel.highlight, ...baseHighlights].slice(0, 4)
-              : baseHighlights;
+          const nextHighlights = baseHighlights;
 
           const srvStandings =
             srv.standings && (srv.standings.home || srv.standings.away)
@@ -965,8 +1029,8 @@ export default function App() {
               ? {
                   ...m,
                   missing: {
-                    home: item.missingHome || m.missing.home,
-                    away: item.missingAway || m.missing.away
+                    home: item.missingHome !== undefined ? item.missingHome : m.missing.home,
+                    away: item.missingAway !== undefined ? item.missingAway : m.missing.away
                   },
                   lineups:
                     item.lineupHome || item.lineupAway
@@ -1063,8 +1127,8 @@ export default function App() {
             return {
               ...m,
               missing: {
-                home: it.missingHome || m.missing.home,
-                away: it.missingAway || m.missing.away
+                home: it.missingHome !== undefined ? it.missingHome : m.missing.home,
+                away: it.missingAway !== undefined ? it.missingAway : m.missing.away
               },
               lineups:
                 it.lineupHome || it.lineupAway
@@ -1134,8 +1198,8 @@ export default function App() {
             Spor Toto <span className="text-emerald-600">Analiz</span>
           </a>
 
-          {/* Zone 2: 5 Concise Single-line Nav Links */}
-          <nav className="hidden md:flex items-center gap-6" aria-label="Ana Menü">
+          {/* Zone 2: Concise Single-line Nav Links */}
+          <nav className="hidden md:flex items-center gap-4 lg:gap-5" aria-label="Ana Menü">
             {NAV_ITEMS.map((item) => {
               const active = activeTab === item.id;
               return (
@@ -1291,6 +1355,7 @@ export default function App() {
               });
             }}
             ytChannels={ytChannels}
+            geminiCoupon={geminiCoupon}
             onUpdateSquadInfo={handleUpdateSquadInfo}
             onRefreshMatchIntel={handleRefreshMatchIntel}
             refreshingMatchId={refreshingMatchId}
@@ -1304,6 +1369,7 @@ export default function App() {
           <AiCouponTab
             matches={matches}
             ytChannels={ytChannels}
+            geminiCoupon={geminiCoupon}
             userSelections={selections}
             aiCoupon={aiCoupon}
             unitPrice={unitPrice}
@@ -1318,6 +1384,67 @@ export default function App() {
               handleSaveCoupon(customName || `YZ Kuponu${activeLabel}`, aiCoupon.columns, true);
             }}
             onApplyYtConsensus={handleApplyYtConsensus}
+            onShowToast={showToast}
+          />
+        )}
+
+        {activeTab === 'gemini' && (
+          <GeminiCouponTab
+            currentMatches={matches}
+            ytChannels={ytChannels}
+            geminiCoupon={geminiCoupon}
+            unitPrice={unitPrice}
+            onUpdateGeminiCoupon={(nextGem) => {
+              setGeminiCoupon(nextGem);
+              if (nextGem?.matches?.length === 15) {
+                setMatches((prev) =>
+                  prev.map((m, idx) => {
+                    const gm =
+                      nextGem.matches.find((g) => g.id === m.id) || nextGem.matches[idx];
+                    if (!gm) return m;
+                    const gAnalysis =
+                      gm.analysis && gm.analysis.length > 0
+                        ? gm.analysis
+                        : gm.reason
+                          ? [gm.reason]
+                          : m.highlights;
+                    return {
+                      ...m,
+                      highlights: gAnalysis,
+                      note: gm.reason || m.note
+                    };
+                  })
+                );
+              }
+            }}
+            onSaveToPool={(name, cols) => handleSaveCoupon(name, cols, true)}
+            onLoadToBulletin={({ matches: gMatches, selections: gSel, filters: gFilters, systemMode: gMode }) => {
+              const oldKey = matches.map((m) => `${m.home}|${m.away}`).join(',');
+              const newKey = gMatches.map((m) => `${m.home}|${m.away}`).join(',');
+              if (oldKey !== newKey && gMatches.length === 15) {
+                setMatches(gMatches);
+                setMatchResults({});
+                setMatchScores({});
+              } else if (gMatches.length === 15) {
+                setMatches((prev) =>
+                  prev.map((m, idx) => {
+                    const gm = gMatches[idx];
+                    if (!gm) return m;
+                    return {
+                      ...m,
+                      highlights: gm.highlights?.length ? gm.highlights : m.highlights,
+                      note: gm.note || m.note
+                    };
+                  })
+                );
+              }
+              setSelections(gSel);
+              setFilters(gFilters);
+              setCustomBanko({});
+              setSystemMode(gMode);
+              setActiveTab('bulletin');
+              showToast('Gemini kuponu, maç analizleri ve filtreleri bültene aktarıldı.');
+            }}
             onShowToast={showToast}
           />
         )}
@@ -1440,7 +1567,7 @@ export default function App() {
       {/* Mobile Bottom Navigation (<= 15% height) */}
       <nav
         aria-label="Mobil Menü"
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-5"
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-6"
       >
         {NAV_ITEMS.map((item) => {
           const active = activeTab === item.id;
