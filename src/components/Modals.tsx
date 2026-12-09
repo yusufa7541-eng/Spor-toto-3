@@ -1,8 +1,10 @@
-import React, { useEffect, useState } from 'react';
-import { Check, Copy, X } from 'lucide-react';
-import { parseBulletinText } from '../data/initialWeek21';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Check, Cloud, Copy, Database, RefreshCw, Shield, Upload, X } from 'lucide-react';
+import { parseBulletinText } from '../data/defaultBulletin';
 import { packColumns } from '../engine/packer';
 import { MatchItem, PickOption } from '../types/toto';
+import { copyToClipboard } from '../utils/clipboard';
+import { scanLegacyV2Storage } from '../utils/vaultSync';
 
 interface PackerModalProps {
   isOpen: boolean;
@@ -12,6 +14,7 @@ interface PackerModalProps {
   columns: PickOption[][];
   unitPrice: number;
   matches: MatchItem[];
+  persistLocal?: boolean;
 }
 
 export const PackerModal: React.FC<PackerModalProps> = ({
@@ -21,9 +24,11 @@ export const PackerModal: React.FC<PackerModalProps> = ({
   couponName,
   columns,
   unitPrice,
-  matches
+  matches,
+  persistLocal = true
 }) => {
   const [doneMap, setDoneMap] = useState<Record<string, boolean>>(() => {
+    if (!persistLocal) return {};
     try {
       const saved = localStorage.getItem('st_pack_done_v2');
       return saved ? JSON.parse(saved) : {};
@@ -32,6 +37,19 @@ export const PackerModal: React.FC<PackerModalProps> = ({
     }
   });
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!persistLocal) {
+      setDoneMap({});
+      return;
+    }
+    try {
+      const saved = localStorage.getItem('st_pack_done_v2');
+      setDoneMap(saved ? JSON.parse(saved) : {});
+    } catch {
+      setDoneMap({});
+    }
+  }, [persistLocal]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -51,10 +69,12 @@ export const PackerModal: React.FC<PackerModalProps> = ({
     const key = `${couponId}:${idx}`;
     const next = { ...doneMap, [key]: !doneMap[key] };
     setDoneMap(next);
-    try {
-      localStorage.setItem('st_pack_done_v2', JSON.stringify(next));
-    } catch {
-      // ignore storage quota errors
+    if (persistLocal) {
+      try {
+        localStorage.setItem('st_pack_done_v2', JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
     }
   };
 
@@ -62,9 +82,11 @@ export const PackerModal: React.FC<PackerModalProps> = ({
     const text = picks
       .map((p, i) => `${i + 1}. ${matches[i]?.home ?? ''} - ${matches[i]?.away ?? ''}: ${p.join('/')}`)
       .join('\n');
-    navigator.clipboard?.writeText(text).then(() => {
-      setCopiedIdx(idx);
-      setTimeout(() => setCopiedIdx(null), 1600);
+    void copyToClipboard(text).then((ok) => {
+      if (ok) {
+        setCopiedIdx(idx);
+        setTimeout(() => setCopiedIdx(null), 1600);
+      }
     });
   };
 
@@ -300,6 +322,232 @@ export const ImportBulletinModal: React.FC<ImportBulletinModalProps> = ({
             </button>
           </div>
         </form>
+      </div>
+    </div>
+  );
+};
+
+export interface SettingsModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  authMode: 'guest' | 'admin';
+  dbHydrated: boolean;
+  cloudVersion: number;
+  syncStatus: 'idle' | 'syncing' | 'ready' | 'waking' | 'conflict';
+  onRequestAdminLogin: () => void;
+  onForceCloudSync: () => void;
+  onMigrateV2: () => {
+    foundKeys: number;
+    importedCoupons: number;
+    importedHistory: number;
+    importedPresets: number;
+    importedNotes: number;
+  };
+}
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  isOpen,
+  onClose,
+  authMode,
+  dbHydrated,
+  cloudVersion,
+  syncStatus,
+  onRequestAdminLogin,
+  onForceCloudSync,
+  onMigrateV2
+}) => {
+  const [migrationNote, setMigrationNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setMigrationNote(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, onClose]);
+
+  const legacyScan = useMemo(() => {
+    if (!isOpen) {
+      return { keysFound: [], coupons: [], history: [], presets: [], notes: {} };
+    }
+    return scanLegacyV2Storage();
+  }, [isOpen]);
+
+  if (!isOpen) return null;
+
+  const syncLabel =
+    authMode === 'guest'
+      ? 'Misafir Modu (Bulut kapalı)'
+      : !dbHydrated
+        ? 'Sunucu uyanıyor / bağlantı bekleniyor'
+        : syncStatus === 'syncing'
+          ? 'Bulutla eşitleniyor...'
+          : syncStatus === 'conflict'
+            ? 'Sürüm çakışması birleştirildi'
+            : `Bulut Senkronize (Sürüm v${cloudVersion})`;
+
+  const handleMigrateClick = () => {
+    if (authMode !== 'admin') {
+      setMigrationNote('Aktarılan verilerin Neon bulut veritabanına kaydedilmesi için önce Yetkili Girişi yapın.');
+      onRequestAdminLogin();
+      return;
+    }
+    const summary = onMigrateV2();
+    const total =
+      summary.importedCoupons +
+      summary.importedHistory +
+      summary.importedPresets +
+      summary.importedNotes;
+    if (total > 0) {
+      setMigrationNote(
+        `Aktarım tamamlandı: ${summary.importedCoupons} kupon, ${summary.importedHistory} geçmiş hafta, ${summary.importedPresets} şablon ve ${summary.importedNotes} maç notu yeni formata (st_v3) taşındı.`
+      );
+    } else if (summary.foundKeys > 0) {
+      setMigrationNote('Eski sürümdeki tüm kayıtlar zaten yeni formatta mevcut.');
+    } else {
+      setMigrationNote('Bu tarayıcıda eski sürüme (st_..._v2) ait kayıt bulunamadı.');
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-start justify-center overflow-y-auto p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-modal-title"
+        className="bg-white border border-slate-200 rounded-2xl w-full max-w-lg my-6 text-slate-900 shadow-2xl overflow-hidden"
+      >
+        <div className="flex items-center justify-between p-5 border-b border-slate-200 bg-slate-50/80">
+          <div>
+            <h3 id="settings-modal-title" className="text-base font-bold text-slate-900">
+              Ayarlar &amp; Veri Yönetimi
+            </h3>
+            <p className="text-xs text-slate-600 mt-0.5">
+              Bulut senkronizasyonu, erişim modu ve eski sürüm veri aktarımı
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Kapat"
+            className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 transition-colors cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-4 text-xs">
+          {/* Access Mode & Cloud Status */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-bold text-slate-800">
+                <Cloud className="w-4 h-4 text-emerald-600" />
+                <span>Bulut &amp; Erişim Durumu</span>
+              </div>
+              <span
+                className={`px-2 py-0.5 rounded-md font-semibold ${
+                  authMode === 'admin'
+                    ? dbHydrated
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-amber-100 text-amber-800'
+                    : 'bg-slate-200 text-slate-700'
+                }`}
+              >
+                {authMode === 'admin' ? 'Yetkili Modu' : 'Kullanıcı (Misafir) Modu'}
+              </span>
+            </div>
+
+            <div className="text-slate-600 flex items-center justify-between gap-2">
+              <span>Senkronizasyon:</span>
+              <span className="font-mono font-semibold text-slate-900">{syncLabel}</span>
+            </div>
+
+            {authMode === 'admin' ? (
+              <button
+                type="button"
+                onClick={onForceCloudSync}
+                className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 transition-colors cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Bulut Verisini Şimdi Eşitle (sportoto_v3_state)</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onRequestAdminLogin();
+                }}
+                className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors cursor-pointer"
+              >
+                <Shield className="w-3.5 h-3.5" />
+                <span>Yetkili Girişi Yap (Kayıt &amp; Kasa Erişimi)</span>
+              </button>
+            )}
+          </div>
+
+          {/* v2 -> v3 Legacy Migration */}
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-4 space-y-3">
+            <div className="flex items-center gap-2 font-bold text-slate-900">
+              <Database className="w-4 h-4 text-emerald-700" />
+              <span>Eski Sürümden (v2) Veri Aktarımı</span>
+            </div>
+            <p className="text-slate-600 leading-relaxed">
+              Tarayıcı hafızasındaki eski <span className="font-mono text-slate-800">st_..._v2</span>{' '}
+              kuponlarını, geçmiş haftaları ve notları yeni{' '}
+              <span className="font-mono text-slate-800">st_v3_...</span> formatına tek tıkla aktarır.
+            </p>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
+              <div className="bg-white border border-slate-200 rounded-lg py-2 px-1">
+                <div className="text-sm font-mono font-bold text-slate-900">
+                  {legacyScan.coupons.length}
+                </div>
+                <div className="text-[11px] text-slate-500">Eski Kupon</div>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-lg py-2 px-1">
+                <div className="text-sm font-mono font-bold text-slate-900">
+                  {legacyScan.history.length}
+                </div>
+                <div className="text-[11px] text-slate-500">Geçmiş Hafta</div>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-lg py-2 px-1">
+                <div className="text-sm font-mono font-bold text-slate-900">
+                  {Object.keys(legacyScan.notes).length}
+                </div>
+                <div className="text-[11px] text-slate-500">Maç Notu</div>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-lg py-2 px-1">
+                <div className="text-sm font-mono font-bold text-slate-900">
+                  {legacyScan.presets.length}
+                </div>
+                <div className="text-[11px] text-slate-500">Şablon</div>
+              </div>
+            </div>
+
+            {migrationNote && (
+              <div className="rounded-lg bg-white border border-emerald-200 px-3 py-2 text-emerald-900 font-medium">
+                {migrationNote}
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={handleMigrateClick}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl font-bold bg-slate-900 hover:bg-slate-800 text-white transition-colors cursor-pointer"
+            >
+              <Upload className="w-4 h-4 text-emerald-400" />
+              <span>Eski Sürümden (v2) Kuponları Aktar</span>
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   );

@@ -1,14 +1,31 @@
-import React, { useState } from 'react';
-import { ArrowRight, CheckCircle2, Copy, Cpu, Users } from 'lucide-react';
-import { evaluateColumnsPayout, getBlendedWeights } from '../engine/totoEngine';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowRight,
+  CheckCircle2,
+  Copy,
+  Cpu,
+  RotateCcw,
+  SlidersHorizontal,
+  Users
+} from 'lucide-react';
+import { createDefaultFilters } from '../data/defaultBulletin';
+import {
+  evaluateColumnsPayout,
+  findChannelPickForMatch,
+  getBlendedWeights,
+  getDefaultFavorite
+} from '../engine/totoEngine';
 import {
   AiCouponData,
   AiFilterProfile,
+  FilterConfig,
   GeminiCouponData,
   MatchItem,
   PickOption,
+  SystemMode,
   YouTubeChannel
 } from '../types/toto';
+import { copyToClipboard } from '../utils/clipboard';
 import { TeamCrest } from './TeamCrest';
 
 interface AiCouponTabProps {
@@ -25,6 +42,8 @@ interface AiCouponTabProps {
     preferredProfile?: AiFilterProfile
   ) => void;
   onSelectProfile: (profile: AiFilterProfile) => void;
+  onUpdateAiFilters: (nextFilters: FilterConfig, nextSystemMode?: SystemMode) => void;
+  onResetAiFilters: () => void;
   onLoadAiToBulletin: () => void;
   onSaveAiCoupon: (customName: string) => void;
   onApplyYtConsensus: () => void;
@@ -33,6 +52,63 @@ interface AiCouponTabProps {
 
 const FILTER_PROFILES: AiFilterProfile[] = ['wide', 'medium', 'focused'];
 const GUARANTEE_PROFILES: AiFilterProfile[] = ['g14', 'g13', 'g12'];
+
+const SYSTEM_MODES: { id: SystemMode; label: string }[] = [
+  { id: 'exact', label: 'Tam Filtre' },
+  { id: 'g14', label: '14 Garantili' },
+  { id: 'g13', label: '13 Garantili' },
+  { id: 'g12', label: '12 Garantili' }
+];
+
+interface SmoothBoundInputProps {
+  value: number;
+  min: number;
+  max: number;
+  ariaLabel: string;
+  onCommit: (val: number) => void;
+  className?: string;
+}
+
+const SmoothBoundInput: React.FC<SmoothBoundInputProps> = ({
+  value,
+  min,
+  max,
+  ariaLabel,
+  onCommit,
+  className = ''
+}) => {
+  const [draft, setDraft] = useState(String(value));
+
+  useEffect(() => {
+    setDraft(String(value));
+  }, [value]);
+
+  return (
+    <input
+      type="text"
+      inputMode="numeric"
+      aria-label={ariaLabel}
+      value={draft}
+      onChange={(e) => {
+        const clean = e.target.value.replace(/[^\d]/g, '');
+        setDraft(clean);
+        if (clean !== '') {
+          const parsed = parseInt(clean, 10);
+          if (Number.isFinite(parsed)) {
+            onCommit(Math.max(min, Math.min(max, parsed)));
+          }
+        }
+      }}
+      onBlur={() => {
+        const parsed = parseInt(draft, 10);
+        const finalVal = Number.isFinite(parsed) ? Math.max(min, Math.min(max, parsed)) : value;
+        setDraft(String(finalVal));
+        if (finalVal !== value) onCommit(finalVal);
+      }}
+      className={className}
+    />
+  );
+};
 
 export const AiCouponTab: React.FC<AiCouponTabProps> = ({
   matches,
@@ -43,6 +119,8 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
   unitPrice,
   onGenerateAi,
   onSelectProfile,
+  onUpdateAiFilters,
+  onResetAiFilters,
   onLoadAiToBulletin,
   onSaveAiCoupon,
   onApplyYtConsensus,
@@ -57,12 +135,19 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
   );
   const [aiCouponName, setAiCouponName] = useState('');
   const [bannerImgError, setBannerImgError] = useState(false);
+  const [filterEditorOpen, setFilterEditorOpen] = useState(true);
 
   const commitRange = (rawMin = minInput, rawMax = maxInput) => {
     const parsedMin = parseInt(rawMin, 10);
     const parsedMax = parseInt(rawMax, 10);
-    const nextMin = Math.max(unitPrice || 10, Number.isFinite(parsedMin) && parsedMin > 0 ? parsedMin : minTL);
-    const nextMax = Math.max(nextMin, Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : maxTL);
+    const nextMin = Math.max(
+      unitPrice || 10,
+      Number.isFinite(parsedMin) && parsedMin > 0 ? parsedMin : minTL
+    );
+    const nextMax = Math.max(
+      nextMin,
+      Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : maxTL
+    );
     setMinTL(nextMin);
     setMaxTL(nextMax);
     setMinInput(String(nextMin));
@@ -73,6 +158,47 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
   const activeProfile: AiFilterProfile = aiCoupon.activeProfile || 'wide';
   const activeVariant = aiCoupon.variants?.[activeProfile];
   const cols = aiCoupon.columns;
+  const activeFilters: FilterConfig = useMemo(
+    () =>
+      aiCoupon.appliedFilters ??
+      activeVariant?.appliedFilters ??
+      createDefaultFilters(matches),
+    [aiCoupon.appliedFilters, activeVariant?.appliedFilters, matches]
+  );
+  const activeSystemMode: SystemMode =
+    aiCoupon.systemMode ?? activeVariant?.systemMode ?? 'exact';
+
+  // Live range telemetry of active columns so users see why lowering bounds changes cost
+  const poolMetrics = useMemo(() => {
+    if (cols.length === 0) {
+      return { avgDraws: 0, minDraw: 0, maxDraw: 0, minSurp: 0, maxSurp: 0 };
+    }
+    let sumDraw = 0;
+    let minDraw = 15;
+    let maxDraw = 0;
+    let minSurp = 15;
+    let maxSurp = 0;
+    for (const c of cols) {
+      let d = 0;
+      let s = 0;
+      for (let i = 0; i < matches.length; i++) {
+        if (c[i] === 'X') d++;
+        if (c[i] !== getDefaultFavorite(matches[i])) s++;
+      }
+      sumDraw += d;
+      if (d < minDraw) minDraw = d;
+      if (d > maxDraw) maxDraw = d;
+      if (s < minSurp) minSurp = s;
+      if (s > maxSurp) maxSurp = s;
+    }
+    return {
+      avgDraws: Number((sumDraw / cols.length).toFixed(2)),
+      minDraw,
+      maxDraw,
+      minSurp,
+      maxSurp
+    };
+  }, [cols, matches]);
 
   const handleCopy = () => {
     if (cols.length === 0) {
@@ -80,9 +206,36 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
       return;
     }
     const text = cols.map((c, i) => `${i + 1}: ${c.join('-')}`).join('\n');
-    navigator.clipboard?.writeText(text).then(() => {
-      onShowToast(`${cols.length} adet YZ kolonu panoya kopyalandı.`);
+    void copyToClipboard(text).then((ok) => {
+      onShowToast(
+        ok
+          ? `${cols.length} adet YZ kolonu panoya kopyalandı.`
+          : 'Pano kopyalama başarısız oldu.'
+      );
     });
+  };
+
+  const handleBoundPairChange = (
+    minKey: keyof FilterConfig,
+    maxKey: keyof FilterConfig,
+    which: 'min' | 'max',
+    val: number
+  ) => {
+    const curMin = activeFilters[minKey] as number;
+    const curMax = activeFilters[maxKey] as number;
+    if (which === 'min') {
+      onUpdateAiFilters({
+        ...activeFilters,
+        [minKey]: val,
+        [maxKey]: Math.max(val, curMax)
+      });
+    } else {
+      onUpdateAiFilters({
+        ...activeFilters,
+        [minKey]: Math.min(curMin, val),
+        [maxKey]: val
+      });
+    }
   };
 
   const overlapCount = matches.filter((m) => {
@@ -90,6 +243,19 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
     const ai = aiCoupon.selections[m.id] ?? [];
     return my.length > 0 && my.some((o) => ai.includes(o));
   }).length;
+
+  const handleProfileClick = (profileKey: AiFilterProfile) => {
+    const { nextMin, nextMax } = commitRange();
+    if (
+      nextMin !== aiCoupon.minTL ||
+      nextMax !== aiCoupon.maxTL ||
+      strategy !== aiCoupon.strategy
+    ) {
+      onGenerateAi(nextMin, nextMax, strategy, profileKey);
+    } else {
+      onSelectProfile(profileKey);
+    }
+  };
 
   const renderVariantButton = (profileKey: AiFilterProfile) => {
     const v = aiCoupon.variants?.[profileKey];
@@ -110,7 +276,7 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
       <button
         key={profileKey}
         type="button"
-        onClick={() => onSelectProfile(profileKey)}
+        onClick={() => handleProfileClick(profileKey)}
         title={v.subtitle}
         className={`text-left rounded-xl px-2.5 py-2 border transition-all cursor-pointer space-y-1 ${
           isActive
@@ -148,7 +314,7 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
 
         <div className="text-[9px] text-slate-500 flex items-center justify-between gap-1 tabular-nums">
           <span className="text-amber-700 font-semibold truncate">
-            {payout.label.split('·')[0].trim()}
+            {payout.label.replace('İkramiye Potansiyeli: ', 'İkramiye: ')}
           </span>
           <span className="shrink-0">%{v.stats.eliminatedPct} elendi</span>
         </div>
@@ -162,7 +328,7 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
       <div className="relative rounded-2xl border border-emerald-200/80 overflow-hidden bg-emerald-900 shadow-sm">
         {!bannerImgError && (
           <img
-            src="/src/assets/images/card_tactics_board_1796651451435.jpg"
+            src="/src/assets/images/card_tactics_board_1796651451435.webp"
             alt="Saha kenarında taktik tahtası"
             referrerPolicy="no-referrer"
             onError={() => setBannerImgError(true)}
@@ -179,9 +345,23 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
               Filtreli ve Garantili 6 Farklı Yapay Zeka Kuponu
             </h2>
             <p className="text-xs text-slate-200 leading-relaxed">
-              Model ağırlığı: <strong className="text-emerald-300">%40 Gemini</strong> · <strong className="text-white">%20 Halkoyu</strong> · <strong className="text-white">%20 YouTube</strong> · <strong className="text-white">%15 5 Maç Form</strong> · <strong className="text-white">%5 Sakatlık</strong>
-              {!geminiCoupon && (
-                <span className="text-amber-300"> (Gemini kuponu üretildiğinde otomatik devreye girer)</span>
+              Favori koruma aktif · Ağırlık:{' '}
+              {geminiCoupon ? (
+                <>
+                  <strong className="text-emerald-300">%35 Gemini</strong> ·{' '}
+                  <strong className="text-white">%32 Halkoyu</strong> ·{' '}
+                  <strong className="text-white">%16 YouTube</strong> ·{' '}
+                  <strong className="text-white">%12 Form</strong> ·{' '}
+                  <strong className="text-white">%5 Eksik</strong>
+                </>
+              ) : (
+                <>
+                  <strong className="text-emerald-300">%52 Halkoyu</strong> ·{' '}
+                  <strong className="text-white">%24 YouTube</strong> ·{' '}
+                  <strong className="text-white">%16 Form</strong> ·{' '}
+                  <strong className="text-white">%8 Eksik</strong>{' '}
+                  <span className="text-amber-300">(Gemini üretildiğinde %35 devreye girer)</span>
+                </>
               )}
             </p>
           </div>
@@ -232,7 +412,12 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
             <select
               aria-label="Kupon Stratejisi"
               value={strategy}
-              onChange={(e) => setStrategy(e.target.value as 'balanced' | 'safe' | 'contrarian')}
+              onChange={(e) => {
+                const nextStrat = e.target.value as 'balanced' | 'safe' | 'contrarian';
+                setStrategy(nextStrat);
+                const { nextMin, nextMax } = commitRange();
+                onGenerateAi(nextMin, nextMax, nextStrat, activeProfile);
+              }}
               className="px-2 py-1 text-[11px] font-medium rounded-md bg-slate-50 border border-slate-300 text-slate-900 focus:border-emerald-600 focus:outline-none"
             >
               <option value="balanced">Dengeli</option>
@@ -261,7 +446,7 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
             <div className="text-[11px] font-bold text-slate-700 px-0.5">
               Sadece Filtreli Kuponlar (İndirgemesiz)
             </div>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               {FILTER_PROFILES.map((k) => renderVariantButton(k))}
             </div>
           </div>
@@ -270,14 +455,14 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
             <div className="text-[11px] font-bold text-slate-700 px-0.5">
               Garantili Sistem Kuponları (Ayrı Üretim)
             </div>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               {GUARANTEE_PROFILES.map((k) => renderVariantButton(k))}
             </div>
           </div>
         </div>
       )}
 
-      {/* Generated AI Coupon Breakdown */}
+      {/* Generated AI Coupon Breakdown + Live Manual Filter Editor */}
       <div className="bg-white border border-slate-200/90 shadow-xs rounded-2xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200">
           <div className="space-y-1">
@@ -287,7 +472,7 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
             <p className="text-xs text-slate-600 tabular-nums">
               {cols.length > 0
                 ? `${cols.length} kolon · ${(cols.length * (aiCoupon.unitPrice || unitPrice)).toLocaleString('tr-TR')} TL · Kolon başına ${aiCoupon.unitPrice || unitPrice} TL`
-                : 'Henüz YZ kuponu üretilmedi.'}
+                : 'Seçili filtrelere uyan kolon kalmadı — aşağıdaki filtre sınırlarını genişletin.'}
             </p>
             {aiCoupon.stats && (() => {
               const activePayout = evaluateColumnsPayout(matches, cols);
@@ -311,6 +496,10 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
                         <span aria-hidden="true">·</span>
                         <span className="font-semibold text-amber-700">
                           {activePayout.label} (Halkoyu %{activePayout.avgPublicPct})
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-slate-600">
+                          Ort. <strong className="font-mono">{poolMetrics.avgDraws}</strong> X/kolon
                         </span>
                       </>
                     )}
@@ -362,6 +551,239 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
             </button>
           </div>
         </div>
+
+        {(activeVariant?.comment || aiCoupon.comment) && (
+          <div className="bg-emerald-50/70 border border-emerald-200/80 rounded-xl px-3.5 py-2.5 text-xs text-emerald-950 leading-relaxed">
+            <span className="font-bold text-emerald-800 mr-1.5">Model Genel Görüşü:</span>
+            <span>{activeVariant?.comment || aiCoupon.comment}</span>
+          </div>
+        )}
+
+        {/* Live Interactive AI Filter Editor */}
+        {Object.keys(aiCoupon.selections).length === 15 && (
+          <div className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50/70">
+            <div className="px-3.5 py-2.5 bg-slate-100/80 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setFilterEditorOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800 cursor-pointer"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Aktif Kupon Filtrelerini Elle Düzenle</span>
+                <span className="text-[11px] font-normal text-slate-500">
+                  ({filterEditorOpen ? 'Gizle' : 'Göster'})
+                </span>
+              </button>
+
+              <div className="flex flex-wrap items-center gap-1">
+                {SYSTEM_MODES.map((sm) => {
+                  const active = activeSystemMode === sm.id;
+                  return (
+                    <button
+                      key={sm.id}
+                      type="button"
+                      onClick={() => onUpdateAiFilters(activeFilters, sm.id)}
+                      className={`px-2 py-0.5 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'bg-white text-slate-700 border-slate-300 hover:border-slate-400'
+                      }`}
+                    >
+                      {sm.label}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={onResetAiFilters}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 cursor-pointer ml-1"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Sıfırla</span>
+                </button>
+              </div>
+            </div>
+
+            {filterEditorOpen && (
+              <div className="p-3.5 space-y-2.5">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs tabular-nums">
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-semibold text-slate-600">Toplam Sürpriz</div>
+                    <div className="flex items-center gap-1">
+                      <SmoothBoundInput
+                        ariaLabel="YZ Minimum Sürpriz"
+                        value={activeFilters.totalSurpMin}
+                        min={0}
+                        max={15}
+                        onCommit={(val) =>
+                          handleBoundPairChange('totalSurpMin', 'totalSurpMax', 'min', val)
+                        }
+                        className="w-full px-2 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-slate-900 text-center"
+                      />
+                      <span className="text-slate-400">–</span>
+                      <SmoothBoundInput
+                        ariaLabel="YZ Maksimum Sürpriz"
+                        value={activeFilters.totalSurpMax}
+                        min={0}
+                        max={15}
+                        onCommit={(val) =>
+                          handleBoundPairChange('totalSurpMin', 'totalSurpMax', 'max', val)
+                        }
+                        className="w-full px-2 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-slate-900 text-center"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-semibold text-slate-600">Beraberlik (X)</div>
+                    <div className="flex items-center gap-1">
+                      <SmoothBoundInput
+                        ariaLabel="YZ Minimum Beraberlik"
+                        value={activeFilters.drawMin}
+                        min={0}
+                        max={15}
+                        onCommit={(val) => handleBoundPairChange('drawMin', 'drawMax', 'min', val)}
+                        className="w-full px-2 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-slate-900 text-center"
+                      />
+                      <span className="text-slate-400">–</span>
+                      <SmoothBoundInput
+                        ariaLabel="YZ Maksimum Beraberlik"
+                        value={activeFilters.drawMax}
+                        min={0}
+                        max={15}
+                        onCommit={(val) => handleBoundPairChange('drawMin', 'drawMax', 'max', val)}
+                        className="w-full px-2 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-slate-900 text-center"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-semibold text-slate-600">Ters Sürpriz</div>
+                    <div className="flex items-center gap-1">
+                      <SmoothBoundInput
+                        ariaLabel="YZ Minimum Ters Sürpriz"
+                        value={activeFilters.upsetMin}
+                        min={0}
+                        max={15}
+                        onCommit={(val) =>
+                          handleBoundPairChange('upsetMin', 'upsetMax', 'min', val)
+                        }
+                        className="w-full px-2 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-slate-900 text-center"
+                      />
+                      <span className="text-slate-400">–</span>
+                      <SmoothBoundInput
+                        ariaLabel="YZ Maksimum Ters Sürpriz"
+                        value={activeFilters.upsetMax}
+                        min={0}
+                        max={15}
+                        onCommit={(val) =>
+                          handleBoundPairChange('upsetMin', 'upsetMax', 'max', val)
+                        }
+                        className="w-full px-2 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-slate-900 text-center"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-semibold text-slate-600">Ev Sahibi (1)</div>
+                    <div className="flex items-center gap-1">
+                      <SmoothBoundInput
+                        ariaLabel="YZ Minimum Ev"
+                        value={activeFilters.homeMin}
+                        min={0}
+                        max={15}
+                        onCommit={(val) => handleBoundPairChange('homeMin', 'homeMax', 'min', val)}
+                        className="w-full px-2 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-slate-900 text-center"
+                      />
+                      <span className="text-slate-400">–</span>
+                      <SmoothBoundInput
+                        ariaLabel="YZ Maksimum Ev"
+                        value={activeFilters.homeMax}
+                        min={0}
+                        max={15}
+                        onCommit={(val) => handleBoundPairChange('homeMin', 'homeMax', 'max', val)}
+                        className="w-full px-2 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-slate-900 text-center"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-semibold text-slate-600">Deplasman (2)</div>
+                    <div className="flex items-center gap-1">
+                      <SmoothBoundInput
+                        ariaLabel="YZ Minimum Deplasman"
+                        value={activeFilters.awayMin}
+                        min={0}
+                        max={15}
+                        onCommit={(val) => handleBoundPairChange('awayMin', 'awayMax', 'min', val)}
+                        className="w-full px-2 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-slate-900 text-center"
+                      />
+                      <span className="text-slate-400">–</span>
+                      <SmoothBoundInput
+                        ariaLabel="YZ Maksimum Deplasman"
+                        value={activeFilters.awayMax}
+                        min={0}
+                        max={15}
+                        onCommit={(val) => handleBoundPairChange('awayMin', 'awayMax', 'max', val)}
+                        className="w-full px-2 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-slate-900 text-center"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-semibold text-slate-600">
+                      Ardışık Maks (1 / X / 2)
+                    </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      <SmoothBoundInput
+                        ariaLabel="YZ Ardışık Maks 1"
+                        value={activeFilters.maxSeq1}
+                        min={1}
+                        max={15}
+                        onCommit={(val) => onUpdateAiFilters({ ...activeFilters, maxSeq1: val })}
+                        className="w-full px-1 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-center text-emerald-700"
+                      />
+                      <SmoothBoundInput
+                        ariaLabel="YZ Ardışık Maks X"
+                        value={activeFilters.maxSeqX}
+                        min={1}
+                        max={15}
+                        onCommit={(val) => onUpdateAiFilters({ ...activeFilters, maxSeqX: val })}
+                        className="w-full px-1 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-center text-amber-700"
+                      />
+                      <SmoothBoundInput
+                        ariaLabel="YZ Ardışık Maks 2"
+                        value={activeFilters.maxSeq2}
+                        min={1}
+                        max={15}
+                        onCommit={(val) => onUpdateAiFilters({ ...activeFilters, maxSeq2: val })}
+                        className="w-full px-1 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-center text-blue-700"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {cols.length > 0 && (
+                  <div className="text-[11px] text-slate-600 flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/80 tabular-nums">
+                    <span>
+                      Kalan Kolon Aralığı: Sürpriz{' '}
+                      <strong className="font-mono text-slate-800">
+                        {poolMetrics.minSurp}–{poolMetrics.maxSurp}
+                      </strong>{' '}
+                      · Beraberlik{' '}
+                      <strong className="font-mono text-slate-800">
+                        {poolMetrics.minDraw}–{poolMetrics.maxDraw}
+                      </strong>
+                    </span>
+                    <span className="text-emerald-700 font-semibold">
+                      Anlık Bedel: {(cols.length * (aiCoupon.unitPrice || unitPrice)).toLocaleString('tr-TR')} TL
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {cols.length > 0 ? (
           <>
@@ -456,7 +878,7 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
           </>
         ) : (
           <div className="py-8 text-center text-xs text-slate-500">
-            Yukarıdan bütçe aralığı seçip “Kuponları Oluştur” butonuna basın.
+            Mevcut filtrelere uyan kolon bulunamadı. Sınırları genişletin veya “Sıfırla” butonuna basın.
           </div>
         )}
       </div>
@@ -513,7 +935,7 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
                       {aiArr.length > 0 ? aiArr.join('/') : '–'}
                     </td>
                     {ytChannels.map((ch) => {
-                      const arr = ch.picks[m.id] ?? [];
+                      const arr = findChannelPickForMatch(ch, m);
                       return (
                         <td key={ch.id} className="px-2.5 py-2 text-center text-slate-600">
                           {arr.length > 0 ? arr.join('/') : '–'}

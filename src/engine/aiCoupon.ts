@@ -1,4 +1,4 @@
-import { createDefaultFilters } from '../data/initialWeek21';
+import { createDefaultFilters } from '../data/defaultBulletin';
 import {
   AiCouponData,
   AiCouponVariant,
@@ -11,7 +11,13 @@ import {
   SystemMode,
   YouTubeChannel
 } from '../types/toto';
-import { generateFilteredColumns, getBlendedWeights, PICK_OPTIONS } from './totoEngine';
+import {
+  evaluateColumnsPayout,
+  generateFilteredColumns,
+  getBlendedWeights,
+  getDefaultFavorite,
+  PICK_OPTIONS
+} from './totoEngine';
 
 export interface AiGenerationParams {
   matches: MatchItem[];
@@ -29,6 +35,7 @@ interface MatchUncertaintyInfo {
   top1: [PickOption, number];
   top2: [PickOption, number];
   top3: [PickOption, number];
+  idealFav: PickOption;
   entropy: number;
   margin: number;
   uncertainty: number;
@@ -42,24 +49,84 @@ const SYSTEM_MODE_LABELS: Record<SystemMode, string> = {
   g12: '12 Garantili'
 };
 
+const PROFILE_META: Record<
+  AiFilterProfile,
+  { title: string; subtitle: string; mode: SystemMode }
+> = {
+  wide: {
+    title: '1. Geniş Filtre',
+    subtitle: '1/X/2 seçimi çok · Sadece filtre (indirgemesiz)',
+    mode: 'exact'
+  },
+  medium: {
+    title: '2. Orta Filtre',
+    subtitle: 'Dengeli 1/X/2 · Sadece filtre (indirgemesiz)',
+    mode: 'exact'
+  },
+  focused: {
+    title: '3. Az Filtre',
+    subtitle: '1/X/2 seçimi az · Hafif filtre (indirgemesiz)',
+    mode: 'exact'
+  },
+  g14: {
+    title: '4. 14 Garantili',
+    subtitle: 'Geniş kapsam + filtreleme + 14 garantili indirgeme',
+    mode: 'g14'
+  },
+  g13: {
+    title: '5. 13 Garantili',
+    subtitle: 'Çok geniş kapsam + filtreleme + 13 garantili indirgeme',
+    mode: 'g13'
+  },
+  g12: {
+    title: '6. 12 Garantili',
+    subtitle: 'Maksimum kapsam + filtreleme + 12 garantili indirgeme',
+    mode: 'g12'
+  }
+};
+
 function evaluateMatchUncertainties(
   matches: MatchItem[],
   ytChannels: YouTubeChannel[],
-  geminiCoupon?: GeminiCouponData | null
+  geminiCoupon?: GeminiCouponData | null,
+  strategy: 'balanced' | 'safe' | 'contrarian' = 'balanced'
 ): MatchUncertaintyInfo[] {
   return matches.map((m) => {
     const bw = getBlendedWeights(m, ytChannels, geminiCoupon);
-    const total = Math.max(1, bw.weights['1'] + bw.weights.X + bw.weights['2']);
-    const probs = [bw.weights['1'] / total, bw.weights.X / total, bw.weights['2'] / total];
+    const pubFav = getDefaultFavorite(m);
+
+    // Strategy-aware ranking that still keeps ideal/most-played option prominent
+    const adj: Record<PickOption, number> = {
+      '1': bw.weights['1'],
+      X: bw.weights.X,
+      '2': bw.weights['2']
+    };
+
+    if (strategy === 'safe') {
+      adj[pubFav] += 10;
+      if (pubFav !== 'X') adj.X = Math.max(4, adj.X - 4);
+    } else if (strategy === 'contrarian') {
+      // Gentle boost to non-favorite value pick without letting draws swamp sides
+      if (bw.valuePick && bw.valuePick !== 'X') {
+        adj[bw.valuePick] += 5;
+      } else {
+        const altSide: PickOption = pubFav === '1' ? '2' : '1';
+        if (m.pct[altSide] >= 22) adj[altSide] += 4;
+      }
+      if (m.pct.X >= 25) adj.X += 3;
+    }
+
+    const total = Math.max(1, adj['1'] + adj.X + adj['2']);
+    const probs = [adj['1'] / total, adj.X / total, adj['2'] / total];
     const entropy =
       -probs.reduce((acc, p) => (p > 0.001 ? acc + p * Math.log(p) : acc), 0) /
       Math.log(3);
 
     const sorted = (
       [
-        ['1', bw.weights['1']],
-        ['X', bw.weights.X],
-        ['2', bw.weights['2']]
+        ['1', adj['1']],
+        ['X', adj.X],
+        ['2', adj['2']]
       ] as [PickOption, number][]
     ).sort((a, b) => b[1] - a[1]);
 
@@ -78,6 +145,7 @@ function evaluateMatchUncertainties(
       top1: sorted[0],
       top2: sorted[1],
       top3: sorted[2],
+      idealFav: pubFav,
       entropy,
       margin,
       uncertainty,
@@ -104,22 +172,334 @@ function buildSelectionsFromCounts(
   return selections;
 }
 
+function evaluateColumnsDistributionQuality(
+  matches: MatchItem[],
+  selections: Record<number, PickOption[]>,
+  columns: PickOption[][],
+  evaluated: MatchUncertaintyInfo[],
+  strategy: 'balanced' | 'safe' | 'contrarian'
+): { avgDraws: number; dominanceViolations: number; qualityPenalty: number } {
+  if (columns.length === 0) {
+    return { avgDraws: 0, dominanceViolations: 0, qualityPenalty: 1000 };
+  }
+
+  let totalDraws = 0;
+  const colCounts = matches.map(() => ({ '1': 0, X: 0, '2': 0 }));
+
+  for (let c = 0; c < columns.length; c++) {
+    const col = columns[c];
+    for (let i = 0; i < matches.length; i++) {
+      const pick = col[i];
+      colCounts[i][pick]++;
+      if (pick === 'X') totalDraws++;
+    }
+  }
+
+  const avgDraws = totalDraws / columns.length;
+  let dominanceViolations = 0;
+  let penalty = 0;
+
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    const sel = selections[m.id] ?? [];
+    if (sel.length < 2) continue;
+
+    const info = evaluated[i];
+    const ideal = info.top1[0]; // top blended/public pick
+    const pubFav = info.idealFav;
+    const counts = colCounts[i];
+
+    // Check if draw beats the ideal side when ideal !== 'X'
+    if (ideal !== 'X' && sel.includes(ideal) && sel.includes('X')) {
+      if (counts.X > counts[ideal]) {
+        dominanceViolations++;
+        penalty += strategy === 'contrarian' ? 2.4 : 3.5;
+      }
+    }
+    // Check if public favorite itself (when clearly >= 42%) is behind X
+    if (pubFav !== 'X' && (m.pct[pubFav] ?? 0) >= 42 && sel.includes(pubFav) && sel.includes('X')) {
+      if (counts.X > counts[pubFav]) {
+        dominanceViolations++;
+        penalty += strategy === 'contrarian' ? 2.8 : 4.0;
+      }
+    }
+    // Check if top1 is trailing any alternative when top1 has a clear edge
+    if (sel.includes(ideal) && info.margin >= 6) {
+      const maxOther = Math.max(
+        ...PICK_OPTIONS.filter((o) => o !== ideal && sel.includes(o)).map((o) => counts[o]),
+        0
+      );
+      if (maxOther > counts[ideal]) {
+        penalty += strategy === 'contrarian' ? 0.6 : 1.8;
+      }
+    }
+  }
+
+  const drawSoftCap = strategy === 'safe' ? 2.1 : strategy === 'balanced' ? 2.5 : 3.2;
+  if (avgDraws > drawSoftCap) {
+    penalty += (avgDraws - drawSoftCap) * (strategy === 'contrarian' ? 1.0 : 2.5);
+  }
+
+  return { avgDraws, dominanceViolations, qualityPenalty: penalty };
+}
+
 function scoreBudgetFit(
   cols: number,
   minCols: number,
   maxCols: number,
   targetCols: number,
-  rawCount: number
+  rawCount: number,
+  qualityPenalty: number,
+  minDesiredRaw = 0
 ): number {
   if (cols === 0) return 1e9;
   if (cols >= minCols && cols <= maxCols) {
-    // Inside budget range: prefer closer to target and slightly wider raw coverage
-    return Math.abs(cols - targetCols) * 0.05 - Math.min(0.04, Math.log10(Math.max(1, rawCount)) * 0.008);
+    const rawBonus =
+      minDesiredRaw > 0 && rawCount >= minDesiredRaw
+        ? 0.35
+        : Math.min(0.15, Math.log10(Math.max(1, rawCount)) * 0.04);
+    // Inside budget: reward quality dominance & anti-draw balance first, then wide coverage & target proximity
+    return qualityPenalty + Math.abs(cols - targetCols) * 0.04 - rawBonus;
   }
-  if (cols > maxCols) {
-    return 100 + (cols - maxCols);
+  const dist = cols > maxCols ? cols - maxCols : minCols - cols;
+  return 100 + dist + qualityPenalty * 0.5;
+}
+
+/**
+ * Computes conditional expectations ONLY inside the currently selected options
+ * so banko matches contribute 0/1 deterministically and draw/surprise bounds
+ * never force draws onto remaining matches.
+ */
+function computeSelectionConditionals(
+  matches: MatchItem[],
+  selections: Record<number, PickOption[]>,
+  ytChannels: YouTubeChannel[],
+  geminiCoupon?: GeminiCouponData | null
+) {
+  let selExpSurp = 0;
+  let selExpDraw = 0;
+  let selExpHome = 0;
+  let selExpAway = 0;
+  let possibleSurp = 0;
+  let possibleDraw = 0;
+  let possibleUpset = 0;
+  let possibleHome = 0;
+  let possibleAway = 0;
+
+  matches.forEach((m) => {
+    const sel = selections[m.id] ?? [];
+    if (sel.length === 0) return;
+
+    const fav = getDefaultFavorite(m);
+    const bw = getBlendedWeights(m, ytChannels, geminiCoupon).weights;
+    const selSum = Math.max(
+      1,
+      sel.reduce((acc, o) => acc + Math.max(2, bw[o]), 0)
+    );
+
+    if (sel.some((o) => o !== fav)) possibleSurp++;
+    if (sel.includes('X')) possibleDraw++;
+    if (sel.some((o) => o !== 'X' && o !== fav)) possibleUpset++;
+    if (sel.includes('1')) possibleHome++;
+    if (sel.includes('2')) possibleAway++;
+
+    sel.forEach((o) => {
+      const p = Math.max(2, bw[o]) / selSum;
+      if (o !== fav) selExpSurp += p;
+      if (o === 'X') selExpDraw += p;
+      if (o === '1') selExpHome += p;
+      if (o === '2') selExpAway += p;
+    });
+  });
+
+  return {
+    selExpSurp,
+    selExpDraw,
+    selExpHome,
+    selExpAway,
+    possibleSurp,
+    possibleDraw,
+    possibleUpset,
+    possibleHome,
+    possibleAway
+  };
+}
+
+export function formatAppliedFiltersSummary(
+  profile: AiFilterProfile,
+  systemMode: SystemMode,
+  activeFilters: FilterConfig,
+  counts: { kapali: number; cifte: number; banko: number }
+): string {
+  const modeLabel = SYSTEM_MODE_LABELS[systemMode];
+  return profile === 'focused'
+    ? `Mod: ${modeLabel} · ${counts.kapali}K · ${counts.cifte}Ç · ${counts.banko}B | Hafif Filtre: Sürpriz ${activeFilters.totalSurpMin}–${activeFilters.totalSurpMax} · Beraberlik ${activeFilters.drawMin}–${activeFilters.drawMax} · Ardışık (1≤${activeFilters.maxSeq1}, X≤${activeFilters.maxSeqX}, 2≤${activeFilters.maxSeq2})`
+    : `Mod: ${modeLabel} · ${counts.kapali}K · ${counts.cifte}Ç · ${counts.banko}B | Sürpriz ${activeFilters.totalSurpMin}–${activeFilters.totalSurpMax} · Beraberlik ${activeFilters.drawMin}–${activeFilters.drawMax} · Ters ${activeFilters.upsetMin}–${activeFilters.upsetMax} · Ardışık (1≤${activeFilters.maxSeq1}, X≤${activeFilters.maxSeqX}, 2≤${activeFilters.maxSeq2})`;
+}
+
+function buildProfileStrategyComment(params: {
+  profile: AiFilterProfile;
+  systemMode: SystemMode;
+  strategy: 'balanced' | 'safe' | 'contrarian';
+  matches: MatchItem[];
+  selections: Record<number, PickOption[]>;
+  columns: PickOption[][];
+  filters: FilterConfig;
+  byUncertainty: MatchUncertaintyInfo[];
+  geminiCoupon?: GeminiCouponData | null;
+}): string {
+  const {
+    profile,
+    systemMode,
+    strategy,
+    matches,
+    selections,
+    columns,
+    filters,
+    byUncertainty,
+    geminiCoupon
+  } = params;
+
+  const bankoList: string[] = [];
+  const riskList: string[] = [];
+  for (const item of byUncertainty) {
+    const sel = selections[item.m.id] ?? [];
+    if (sel.length === 1 && bankoList.length < 3) {
+      bankoList.push(`${item.m.home}–${item.m.away} (${sel[0]})`);
+    } else if (sel.length >= 2 && riskList.length < 3) {
+      riskList.push(`${item.m.home}–${item.m.away} (${sel.join('/')})`);
+    }
   }
-  return 100 + (minCols - cols);
+
+  const stratLabel =
+    strategy === 'safe'
+      ? 'favori koruma odaklı güvenli'
+      : strategy === 'contrarian'
+        ? 'sürpriz ve yüksek ikramiye hedefli'
+        : 'risk-bütçe dengeli';
+
+  const modeLabel = SYSTEM_MODE_LABELS[systemMode];
+  const payout = evaluateColumnsPayout(matches, columns);
+
+  const avgDraws =
+    columns.length > 0
+      ? (
+          columns.reduce(
+            (acc, c) => acc + c.filter((o) => o === 'X').length,
+            0
+          ) / columns.length
+        ).toFixed(1)
+      : '0';
+
+  const parts: string[] = [];
+  parts.push(
+    `Genel Görüş (${PROFILE_META[profile].title}): ${stratLabel} yaklaşımla ${modeLabel} modunda ${columns.length} kolona optimize edildi.`
+  );
+  if (bankoList.length > 0) {
+    parts.push(`Ana banko dayanakları: ${bankoList.join(', ')}.`);
+  }
+  if (riskList.length > 0) {
+    parts.push(`Kritik belirsizlik/sürpriz koruması: ${riskList.join(', ')}.`);
+  }
+  parts.push(
+    `Kolon başına ortalama ${avgDraws} beraberlik, sürpriz bandı ${filters.totalSurpMin}–${filters.totalSurpMax} ve ikramiye profili "${payout.label}".`
+  );
+  if (geminiCoupon?.strategySummary) {
+    parts.push('Gemini (%35) ve YouTube analiz ağırlıkları karışıma dahil edildi.');
+  }
+  return parts.join(' ');
+}
+
+export function recalculateAiVariantWithFilters(params: {
+  aiCoupon: AiCouponData;
+  matches: MatchItem[];
+  ytChannels: YouTubeChannel[];
+  geminiCoupon?: GeminiCouponData | null;
+  nextFilters: FilterConfig;
+  nextSystemMode?: SystemMode;
+}): AiCouponData {
+  const { aiCoupon, matches, ytChannels, geminiCoupon, nextFilters, nextSystemMode } = params;
+  const activeProfile: AiFilterProfile = aiCoupon.activeProfile || 'wide';
+  const curVariant = aiCoupon.variants?.[activeProfile];
+  const selections = curVariant?.selections ?? aiCoupon.selections;
+  const customGroupIds = curVariant?.customGroupIds ?? aiCoupon.customGroupIds ?? [];
+  const systemMode = nextSystemMode ?? curVariant?.systemMode ?? aiCoupon.systemMode ?? 'exact';
+
+  const result = generateFilteredColumns({
+    matches,
+    selections,
+    filters: nextFilters,
+    customBanko: {},
+    customGroupIds: new Set(customGroupIds),
+    systemMode,
+    ytChannels,
+    geminiCoupon
+  });
+
+  const kapaliCount = matches.filter((m) => selections[m.id]?.length === 3).length;
+  const cifteCount = matches.filter((m) => selections[m.id]?.length === 2).length;
+  const bankoCount = matches.filter((m) => selections[m.id]?.length === 1).length;
+  const rawCount = result.rawTotal || curVariant?.stats.rawCount || 0;
+  const filteredCount = result.filteredBeforeReduce;
+  const eliminatedPct =
+    rawCount > 0 ? Math.max(0, Math.round(((rawCount - filteredCount) / rawCount) * 1000) / 10) : 0;
+
+  const nextStats = {
+    rawCount,
+    filteredCount,
+    eliminatedPct,
+    kapaliCount,
+    cifteCount,
+    bankoCount,
+    appliedFiltersSummary: formatAppliedFiltersSummary(activeProfile, systemMode, nextFilters, {
+      kapali: kapaliCount,
+      cifte: cifteCount,
+      banko: bankoCount
+    })
+  };
+
+  const evaluated = evaluateMatchUncertainties(
+    matches,
+    ytChannels,
+    geminiCoupon,
+    aiCoupon.strategy || 'balanced'
+  );
+  const byUncertainty = [...evaluated].sort((a, b) => b.uncertainty - a.uncertainty);
+  const nextComment = buildProfileStrategyComment({
+    profile: activeProfile,
+    systemMode,
+    strategy: aiCoupon.strategy || 'balanced',
+    matches,
+    selections,
+    columns: result.columns,
+    filters: nextFilters,
+    byUncertainty,
+    geminiCoupon
+  });
+
+  const nextVariants = aiCoupon.variants
+    ? {
+        ...aiCoupon.variants,
+        [activeProfile]: {
+          ...aiCoupon.variants[activeProfile],
+          comment: nextComment,
+          columns: result.columns,
+          appliedFilters: { ...nextFilters },
+          systemMode,
+          stats: nextStats
+        }
+      }
+    : undefined;
+
+  return {
+    ...aiCoupon,
+    comment: nextComment,
+    columns: result.columns,
+    appliedFilters: { ...nextFilters },
+    systemMode,
+    stats: nextStats,
+    variants: nextVariants
+  };
 }
 
 function buildVariantForProfile(params: {
@@ -147,40 +527,7 @@ function buildVariantForProfile(params: {
     strategy
   } = params;
 
-  const meta: Record<AiFilterProfile, { title: string; subtitle: string; mode: SystemMode }> = {
-    wide: {
-      title: '1. Geniş Filtre',
-      subtitle: '1/X/2 seçimi çok · Sadece filtre (indirgemesiz)',
-      mode: 'exact'
-    },
-    medium: {
-      title: '2. Orta Filtre',
-      subtitle: 'Dengeli 1/X/2 · Sadece filtre (indirgemesiz)',
-      mode: 'exact'
-    },
-    focused: {
-      title: '3. Az Filtre',
-      subtitle: '1/X/2 seçimi az · Hafif filtre (indirgemesiz)',
-      mode: 'exact'
-    },
-    g14: {
-      title: '4. 14 Garantili',
-      subtitle: 'Geniş kapsam + filtreleme + 14 garantili indirgeme',
-      mode: 'g14'
-    },
-    g13: {
-      title: '5. 13 Garantili',
-      subtitle: 'Çok geniş kapsam + filtreleme + 13 garantili indirgeme',
-      mode: 'g13'
-    },
-    g12: {
-      title: '6. 12 Garantili',
-      subtitle: 'Maksimum kapsam + filtreleme + 12 garantili indirgeme',
-      mode: 'g12'
-    }
-  };
-
-  const fixedMode: SystemMode = meta[profile].mode;
+  const fixedMode: SystemMode = PROFILE_META[profile].mode;
 
   // 1) Initial organic pick counts per profile
   const pickCounts = new Map<number, 1 | 2 | 3>();
@@ -236,28 +583,28 @@ function buildVariantForProfile(params: {
 
   const rawTargets: Record<AiFilterProfile, { min: number; max: number }> = {
     wide: {
-      min: Math.max(targetCols * 4, 144),
-      max: Math.max(targetCols * 36, 2048)
+      min: Math.max(targetCols * 3, 108),
+      max: Math.max(targetCols * 18, 768)
     },
     medium: {
-      min: Math.max(Math.round(targetCols * 1.8), 64),
-      max: Math.max(targetCols * 8, 432)
+      min: Math.max(Math.round(targetCols * 1.4), 48),
+      max: Math.max(targetCols * 2.5, 81)
     },
     focused: {
-      min: Math.max(minCols, Math.round(targetCols * 1.05)),
-      max: Math.max(maxCols * 2, targetCols * 2, 72)
+      min: Math.max(minCols, Math.round(targetCols * 1.0)),
+      max: Math.max(maxCols * 2, targetCols * 2, 64)
     },
     g14: {
-      min: Math.max(targetCols * 5, 160),
-      max: Math.max(targetCols * 42, 2916)
+      min: Math.max(targetCols * 4, 144),
+      max: Math.max(targetCols * 28, 1728)
     },
     g13: {
-      min: Math.max(targetCols * 14, 480),
-      max: Math.max(targetCols * 140, 9000)
+      min: Math.max(targetCols * 12, 384),
+      max: Math.max(targetCols * 110, 6912)
     },
     g12: {
-      min: Math.max(targetCols * 30, 1200),
-      max: Math.max(targetCols * 320, 19683)
+      min: Math.max(targetCols * 24, 960),
+      max: Math.max(targetCols * 240, 13824)
     }
   };
 
@@ -300,56 +647,84 @@ function buildVariantForProfile(params: {
     pickCounts.set(leastUncertain.m.id, (cur - 1) as 1 | 2);
   }
 
-  // 2) Initial statistical filter bounds per profile
+  // 2) Initial transparent, draw-safe filter bounds calibrated on the actual selections
   const baseFilters = createDefaultFilters(matches);
   const trCount = matches.filter((m) => m.league === 'TR').length;
   const euCount = matches.filter((m) => m.league === 'EU').length;
-
-  let expSurp = 0;
-  let expDraw = 0;
-  let expHome = 0;
-  let expAway = 0;
-
-  evaluated.forEach((item) => {
-    const w = getBlendedWeights(item.m, ytChannels, geminiCoupon).weights;
-    const tot = Math.max(1, w['1'] + w.X + w['2']);
-    const p1 = w['1'] / tot;
-    const pX = w.X / tot;
-    const p2 = w['2'] / tot;
-    const fav = Object.entries(item.m.pct).sort((a, b) => b[1] - a[1])[0][0] as PickOption;
-    const pFav = fav === '1' ? p1 : fav === 'X' ? pX : p2;
-    expSurp += 1 - pFav;
-    expDraw += pX;
-    expHome += p1;
-    expAway += p2;
-  });
-
   const uncertainCluster = new Set(byUncertainty.slice(0, 6).map((x) => x.m.id));
-  const clusterMultiCount = byUncertainty
-    .slice(0, 6)
-    .filter((x) => (pickCounts.get(x.m.id) ?? 1) >= 2).length;
 
-  const shift = strategy === 'safe' ? -1 : strategy === 'contrarian' ? 1.5 : 0;
+  let currentCounts = new Map(pickCounts);
+  let selections = buildSelectionsFromCounts(byUncertainty, currentCounts);
+  const cond = computeSelectionConditionals(matches, selections, ytChannels, geminiCoupon);
 
-  let activeFilters: FilterConfig;
-  if (profile === 'wide' || profile === 'g14' || profile === 'g13' || profile === 'g12') {
-    const surpMin = Math.max(1, Math.round(expSurp - 1.2 + shift));
-    const surpMax = Math.min(13, Math.max(surpMin + 2, Math.round(expSurp + 1.4 + shift)));
-    const drawMin = Math.max(1, Math.round(expDraw - 1.1 + (strategy === 'contrarian' ? 0.5 : 0)));
-    const drawMax = Math.min(8, Math.max(drawMin + 1, Math.round(expDraw + 1.2)));
-    const upsetMin = strategy === 'contrarian' ? 1 : 0;
-    const upsetMax = strategy === 'safe' ? 2 : strategy === 'contrarian' ? 5 : 3;
-    const homeMin = Math.max(2, Math.round(expHome - 2.3));
-    const homeMax = Math.min(13, Math.max(homeMin + 3, Math.round(expHome + 2.3)));
-    const awayMin = Math.max(1, Math.round(expAway - 2.1));
-    const awayMax = Math.min(11, Math.max(awayMin + 3, Math.round(expAway + 2.1)));
-    const customMin = Math.min(clusterMultiCount, strategy === 'safe' ? 1 : 2);
-    const customMax = Math.min(6, Math.max(customMin + 2, 5));
+  const buildInitialFiltersForProfile = (): FilterConfig => {
+    const drawCapDefault = strategy === 'safe' ? 2 : strategy === 'balanced' ? 3 : 4;
+    const surpShift = strategy === 'safe' ? -1 : strategy === 'contrarian' ? 1 : 0;
 
-    activeFilters = {
+    if (profile === 'focused') {
+      return {
+        ...baseFilters,
+        totalSurpMin: 0,
+        totalSurpMax: Math.min(15, Math.max(3, cond.possibleSurp)),
+        drawMin: 0,
+        drawMax: Math.min(Math.max(1, cond.possibleDraw), strategy === 'contrarian' ? 5 : 4),
+        upsetMin: 0,
+        upsetMax: Math.min(15, Math.max(3, cond.possibleUpset)),
+        homeMin: 0,
+        homeMax: 15,
+        awayMin: 0,
+        awayMax: 15,
+        trSurpMin: 0,
+        trSurpMax: trCount,
+        trDrawMin: 0,
+        trDrawMax: trCount,
+        euSurpMin: 0,
+        euSurpMax: euCount,
+        euDrawMin: 0,
+        euDrawMax: euCount,
+        maxSeq1: 5,
+        maxSeqX: 2,
+        maxSeq2: 4,
+        seqExcludeBanko: true,
+        customMin: 0,
+        customMax: 15
+      };
+    }
+
+    const totalSurpMin =
+      strategy === 'contrarian'
+        ? Math.min(Math.max(0, cond.possibleSurp - 2), Math.max(1, Math.floor(cond.selExpSurp)))
+        : strategy === 'balanced' && cond.possibleSurp >= 4
+          ? 1
+          : 0;
+    const totalSurpMax = Math.min(
+      cond.possibleSurp,
+      Math.max(totalSurpMin + 2, Math.round(cond.selExpSurp + 2.2 + surpShift))
+    );
+
+    const drawMin = 0;
+    const drawMax = Math.max(
+      1,
+      Math.min(cond.possibleDraw || 1, Math.max(drawCapDefault, Math.round(cond.selExpDraw + 0.8)))
+    );
+
+    const upsetMin = 0;
+    // Always keep upsetMax generous relative to totalSurpMax so non-draw upsets are NOT forced into X
+    const upsetMax = Math.min(
+      Math.max(2, cond.possibleUpset),
+      Math.max(strategy === 'safe' ? 3 : 4, totalSurpMax)
+    );
+
+    const homeMin = Math.max(0, Math.floor(cond.selExpHome - 3));
+    const homeMax = Math.min(15, Math.max(homeMin + 3, Math.ceil(cond.selExpHome + 3)));
+    const awayMin = Math.max(0, Math.floor(cond.selExpAway - 3));
+    const awayMax = Math.min(15, Math.max(awayMin + 3, Math.ceil(cond.selExpAway + 3)));
+
+    // Keep hidden league/custom bounds open so user-facing filter edits work directly and never hit hidden floors
+    return {
       ...baseFilters,
-      totalSurpMin: surpMin,
-      totalSurpMax: surpMax,
+      totalSurpMin,
+      totalSurpMax: Math.max(totalSurpMin, totalSurpMax),
       drawMin,
       drawMax,
       upsetMin,
@@ -358,92 +733,30 @@ function buildVariantForProfile(params: {
       homeMax,
       awayMin,
       awayMax,
-      trSurpMin: trCount >= 4 ? 1 : 0,
+      trSurpMin: 0,
       trSurpMax: trCount,
       trDrawMin: 0,
-      trDrawMax: Math.max(0, Math.min(trCount, drawMax)),
-      euSurpMin: euCount >= 6 ? Math.max(1, Math.round(surpMin * (euCount / 15) - 1)) : 0,
+      trDrawMax: trCount,
+      euSurpMin: 0,
       euSurpMax: euCount,
       euDrawMin: 0,
-      euDrawMax: Math.max(0, Math.min(euCount, drawMax)),
-      maxSeq1: strategy === 'safe' ? 4 : 3,
+      euDrawMax: euCount,
+      maxSeq1: strategy === 'safe' ? 5 : 4,
       maxSeqX: 2,
-      maxSeq2: 3,
-      seqExcludeBanko: true,
-      customMin,
-      customMax
-    };
-  } else if (profile === 'medium') {
-    const surpMin = Math.max(0, Math.round(expSurp - 2.0 + shift));
-    const surpMax = Math.min(14, Math.max(surpMin + 3, Math.round(expSurp + 2.0 + shift)));
-    const drawMin = Math.max(0, Math.round(expDraw - 1.8));
-    const drawMax = Math.min(9, Math.max(drawMin + 2, Math.round(expDraw + 1.8)));
-    const upsetMin = 0;
-    const upsetMax = strategy === 'safe' ? 3 : strategy === 'contrarian' ? 6 : 4;
-    const customMin = Math.min(clusterMultiCount, 1);
-
-    activeFilters = {
-      ...baseFilters,
-      totalSurpMin: surpMin,
-      totalSurpMax: surpMax,
-      drawMin,
-      drawMax,
-      upsetMin,
-      upsetMax,
-      homeMin: Math.max(0, Math.round(expHome - 3.2)),
-      homeMax: Math.min(15, Math.round(expHome + 3.2)),
-      awayMin: Math.max(0, Math.round(expAway - 3.2)),
-      awayMax: Math.min(15, Math.round(expAway + 3.2)),
-      trSurpMin: 0,
-      trSurpMax: trCount,
-      trDrawMin: 0,
-      trDrawMax: trCount,
-      euSurpMin: 0,
-      euSurpMax: euCount,
-      euDrawMin: 0,
-      euDrawMax: euCount,
-      maxSeq1: 4,
-      maxSeqX: 3,
-      maxSeq2: 4,
-      seqExcludeBanko: true,
-      customMin,
-      customMax: 6
-    };
-  } else {
-    activeFilters = {
-      ...baseFilters,
-      totalSurpMin: 0,
-      totalSurpMax: 15,
-      drawMin: 0,
-      drawMax: 10,
-      upsetMin: 0,
-      upsetMax: strategy === 'safe' ? 4 : 7,
-      homeMin: 0,
-      homeMax: 15,
-      awayMin: 0,
-      awayMax: 15,
-      trSurpMin: 0,
-      trSurpMax: trCount,
-      trDrawMin: 0,
-      trDrawMax: trCount,
-      euSurpMin: 0,
-      euSurpMax: euCount,
-      euDrawMin: 0,
-      euDrawMax: euCount,
-      maxSeq1: 6,
-      maxSeqX: 4,
-      maxSeq2: 5,
+      maxSeq2: strategy === 'safe' ? 4 : 3,
       seqExcludeBanko: true,
       customMin: 0,
-      customMax: 6
+      customMax: 15
     };
-  }
+  };
+
+  let activeFilters = buildInitialFiltersForProfile();
 
   const runEval = (
     sel: Record<number, PickOption[]>,
     flt: FilterConfig
-  ): GenerationResult =>
-    generateFilteredColumns({
+  ): { res: GenerationResult; fit: number } => {
+    const res = generateFilteredColumns({
       matches,
       selections: sel,
       filters: flt,
@@ -453,50 +766,72 @@ function buildVariantForProfile(params: {
       ytChannels,
       geminiCoupon
     });
+    const qual = evaluateColumnsDistributionQuality(matches, sel, res.columns, evaluated, strategy);
+    const fit = scoreBudgetFit(
+      res.columns.length,
+      minCols,
+      maxCols,
+      targetCols,
+      res.rawTotal,
+      qual.qualityPenalty
+    );
+    return { res, fit };
+  };
 
-  let currentCounts = new Map(pickCounts);
-  let selections = buildSelectionsFromCounts(byUncertainty, currentCounts);
-  let result = runEval(selections, activeFilters);
+  let evaluatedRun = runEval(selections, activeFilters);
+  let result = evaluatedRun.res;
+  let currentFit = evaluatedRun.fit;
 
   // Guarantee non-empty filtered pool if initial filter was too tight
   if (result.filteredBeforeReduce === 0 || result.columns.length === 0) {
     activeFilters = {
       ...activeFilters,
-      customMin: Math.max(0, activeFilters.customMin - 1),
-      customMax: 6,
-      maxSeq1: Math.max(activeFilters.maxSeq1, 5),
-      maxSeqX: Math.max(activeFilters.maxSeqX, 3),
-      maxSeq2: Math.max(activeFilters.maxSeq2, 4),
-      homeMin: Math.max(0, activeFilters.homeMin - 2),
-      homeMax: Math.min(15, activeFilters.homeMax + 2),
-      awayMin: Math.max(0, activeFilters.awayMin - 2),
-      awayMax: Math.min(15, activeFilters.awayMax + 2),
-      totalSurpMin: Math.max(0, activeFilters.totalSurpMin - 1),
-      totalSurpMax: Math.min(15, activeFilters.totalSurpMax + 1),
-      drawMin: Math.max(0, activeFilters.drawMin - 1),
-      drawMax: Math.min(15, activeFilters.drawMax + 1),
+      totalSurpMin: 0,
+      totalSurpMax: 15,
+      drawMin: 0,
+      drawMax: 15,
       upsetMin: 0,
-      upsetMax: Math.max(activeFilters.upsetMax, 5),
-      trSurpMin: 0,
-      euSurpMin: 0
+      upsetMax: 15,
+      homeMin: 0,
+      homeMax: 15,
+      awayMin: 0,
+      awayMax: 15,
+      maxSeq1: 6,
+      maxSeqX: 3,
+      maxSeq2: 5,
+      customMin: 0,
+      customMax: 15
     };
-    result = runEval(selections, activeFilters);
+    evaluatedRun = runEval(selections, activeFilters);
+    result = evaluatedRun.res;
+    currentFit = evaluatedRun.fit;
   }
 
-  // Track best candidate seen so far across all valid steps
   let bestState = {
     counts: new Map(currentCounts),
     selections,
     filters: activeFilters,
     result,
-    fit: scoreBudgetFit(result.columns.length, minCols, maxCols, targetCols, result.rawTotal)
+    fit: currentFit
   };
 
-  // Multi-step budget calibration loop (filters first to preserve wide picks, then controlled pick scaling)
+  // Multi-step budget + quality calibration loop:
+  // Strictly avoids raising totalSurpMin / drawMin / customMin when tightening,
+  // prioritizing drawMax / extreme surprise upper bounds / pick reductions that keep ideal favorites dominant.
   const MAX_STEPS = 24;
   for (let step = 0; step < MAX_STEPS; step++) {
     const curCols = result.columns.length;
-    if (curCols >= minCols && curCols <= maxCols) break;
+    const curQual = evaluateColumnsDistributionQuality(
+      matches,
+      selections,
+      result.columns,
+      evaluated,
+      strategy
+    );
+    const inBudget = curCols >= minCols && curCols <= maxCols;
+    if (inBudget && curQual.dominanceViolations === 0 && curQual.qualityPenalty < 1.0) {
+      break;
+    }
 
     type CandidateMove = {
       counts: Map<number, 1 | 2 | 3>;
@@ -508,97 +843,152 @@ function buildVariantForProfile(params: {
 
     const moves: CandidateMove[] = [];
     const tryMove = (flt: FilterConfig, nextMap: Map<number, 1 | 2 | 3>) => {
-      const sel = nextMap === currentCounts ? selections : buildSelectionsFromCounts(byUncertainty, nextMap);
-      const res = runEval(sel, flt);
+      const sel =
+        nextMap === currentCounts ? selections : buildSelectionsFromCounts(byUncertainty, nextMap);
+      const { res, fit } = runEval(sel, flt);
       if (res.columns.length === 0) return;
       moves.push({
         counts: nextMap,
         selections: sel,
         filters: flt,
         res,
-        fit: scoreBudgetFit(res.columns.length, minCols, maxCols, targetCols, res.rawTotal)
+        fit
       });
     };
 
-    if (curCols > maxCols) {
-      // A) Try tightening individual filter bounds first (preserves wide 1/X/2 coverage)
-      if (activeFilters.totalSurpMax > activeFilters.totalSurpMin + 1) {
-        tryMove({ ...activeFilters, totalSurpMax: activeFilters.totalSurpMax - 1 }, currentCounts);
+    if (curCols > maxCols || (inBudget && curQual.qualityPenalty >= 1.0)) {
+      // Measure actual maxima in surviving columns so tightening steps always target active bounds (no no-ops)
+      let actMaxSurp = 0;
+      let actMaxDraw = 0;
+      let actMaxUpset = 0;
+      let actMaxHome = 0;
+      let actMaxAway = 0;
+      for (const col of result.columns) {
+        let s = 0;
+        let d = 0;
+        let u = 0;
+        let h = 0;
+        let a = 0;
+        for (let i = 0; i < matches.length; i++) {
+          const o = col[i];
+          const fav = getDefaultFavorite(matches[i]);
+          if (o !== fav) s++;
+          if (o === 'X') d++;
+          if (o !== 'X' && o !== fav) u++;
+          if (o === '1') h++;
+          if (o === '2') a++;
+        }
+        if (s > actMaxSurp) actMaxSurp = s;
+        if (d > actMaxDraw) actMaxDraw = d;
+        if (u > actMaxUpset) actMaxUpset = u;
+        if (h > actMaxHome) actMaxHome = h;
+        if (a > actMaxAway) actMaxAway = a;
       }
-      if (profile !== 'focused' && activeFilters.totalSurpMin + 1 < activeFilters.totalSurpMax) {
-        tryMove({ ...activeFilters, totalSurpMin: activeFilters.totalSurpMin + 1 }, currentCounts);
+
+      // Protect headroom for every match where 1 or 2 is the public/ideal favorite
+      let minSafeHomeCap = 2;
+      let minSafeAwayCap = 2;
+      for (const m of matches) {
+        const sel = selections[m.id] ?? [];
+        const fav = getDefaultFavorite(m);
+        if (sel.includes('1') && (sel.length === 1 || fav === '1')) minSafeHomeCap++;
+        if (sel.includes('2') && (sel.length === 1 || fav === '2')) minSafeAwayCap++;
       }
-      if (activeFilters.drawMax > activeFilters.drawMin + 1) {
-        tryMove({ ...activeFilters, drawMax: activeFilters.drawMax - 1 }, currentCounts);
+
+      // Tighten excessive draws (> 2) and non-favorite surprises first, keeping ideal favorites unharmed
+      const minDrawCap = 2;
+      const nextDrawMax = Math.min(activeFilters.drawMax - 1, Math.max(0, actMaxDraw - 1));
+      if (nextDrawMax >= Math.max(activeFilters.drawMin, minDrawCap) && nextDrawMax < activeFilters.drawMax) {
+        tryMove({ ...activeFilters, drawMax: nextDrawMax }, currentCounts);
       }
-      if (activeFilters.upsetMax > activeFilters.upsetMin) {
-        tryMove({ ...activeFilters, upsetMax: activeFilters.upsetMax - 1 }, currentCounts);
+      if (curQual.dominanceViolations > 0 && activeFilters.totalSurpMin > 0) {
+        tryMove(
+          { ...activeFilters, totalSurpMin: activeFilters.totalSurpMin - 1 },
+          currentCounts
+        );
       }
-      if (profile !== 'focused' && activeFilters.homeMax > activeFilters.homeMin + 2) {
-        tryMove({ ...activeFilters, homeMax: activeFilters.homeMax - 1 }, currentCounts);
+      const nextUpsetMax = Math.min(activeFilters.upsetMax - 1, Math.max(0, actMaxUpset - 1));
+      if (nextUpsetMax >= Math.max(activeFilters.upsetMin + 1, 1) && nextUpsetMax < activeFilters.upsetMax) {
+        tryMove({ ...activeFilters, upsetMax: nextUpsetMax }, currentCounts);
       }
-      if (profile !== 'focused' && activeFilters.awayMax > activeFilters.awayMin + 2) {
-        tryMove({ ...activeFilters, awayMax: activeFilters.awayMax - 1 }, currentCounts);
+      const nextSurpMax = Math.min(activeFilters.totalSurpMax - 1, Math.max(0, actMaxSurp - 1));
+      if (nextSurpMax >= Math.max(activeFilters.totalSurpMin + 1, 2) && nextSurpMax < activeFilters.totalSurpMax) {
+        tryMove({ ...activeFilters, totalSurpMax: nextSurpMax }, currentCounts);
       }
-      if (profile !== 'focused' && activeFilters.customMin < 4) {
-        tryMove({ ...activeFilters, customMin: activeFilters.customMin + 1 }, currentCounts);
+      if (activeFilters.maxSeqX > 1) {
+        tryMove({ ...activeFilters, maxSeqX: activeFilters.maxSeqX - 1 }, currentCounts);
       }
-      if (profile !== 'focused' && activeFilters.customMax > activeFilters.customMin + 1) {
-        tryMove({ ...activeFilters, customMax: activeFilters.customMax - 1 }, currentCounts);
+      const nextHomeMax = Math.min(activeFilters.homeMax - 1, Math.max(0, actMaxHome - 1));
+      if (nextHomeMax >= Math.max(activeFilters.homeMin + 2, minSafeHomeCap) && nextHomeMax < activeFilters.homeMax) {
+        tryMove({ ...activeFilters, homeMax: nextHomeMax }, currentCounts);
       }
-      if (activeFilters.maxSeq1 > 2) {
+      const nextAwayMax = Math.min(activeFilters.awayMax - 1, Math.max(0, actMaxAway - 1));
+      if (nextAwayMax >= Math.max(activeFilters.awayMin + 2, minSafeAwayCap) && nextAwayMax < activeFilters.awayMax) {
+        tryMove({ ...activeFilters, awayMax: nextAwayMax }, currentCounts);
+      }
+      if (activeFilters.maxSeq1 > 4) {
         tryMove({ ...activeFilters, maxSeq1: activeFilters.maxSeq1 - 1 }, currentCounts);
       }
-      if (activeFilters.maxSeq2 > 2) {
+      if (activeFilters.maxSeq2 > 3) {
         tryMove({ ...activeFilters, maxSeq2: activeFilters.maxSeq2 - 1 }, currentCounts);
       }
-
-      // B) Also evaluate stepping down the least uncertain 2->1 or 3->2 pick
-      const leastUncertain = [...byUncertainty]
-        .reverse()
-        .find((item) => (currentCounts.get(item.m.id) ?? 1) > 1);
-      if (leastUncertain) {
-        const nextMap = new Map(currentCounts);
-        const cur = nextMap.get(leastUncertain.m.id) ?? 2;
-        nextMap.set(leastUncertain.m.id, (cur - 1) as 1 | 2);
-        tryMove(activeFilters, nextMap);
+      // Fallback: only allow drawMax = 1 if still over budget or draw dominance persists
+      if (
+        (curCols > maxCols || curQual.dominanceViolations > 0) &&
+        activeFilters.drawMax > Math.max(activeFilters.drawMin, 1)
+      ) {
+        tryMove({ ...activeFilters, drawMax: activeFilters.drawMax - 1 }, currentCounts);
       }
 
-      // Prefer a filter-tightening move if one strictly improves fit AND gets meaningfully closer
-      // Only prefer pick reduction when filter-only moves can't reach [minCols, maxCols] or stalls
-      const curFit = scoreBudgetFit(curCols, minCols, maxCols, targetCols, result.rawTotal);
+      // If over maxCols, also evaluate stepping down the least uncertain multi-pick match
+      // (for 'wide', give filter-based trimming 4 steps first so wide keeps broader 1/X/2 coverage than medium)
+      if (curCols > maxCols && (profile !== 'wide' || step >= 4 || moves.length === 0)) {
+        const leastUncertain = [...byUncertainty]
+          .reverse()
+          .find((item) => (currentCounts.get(item.m.id) ?? 1) > 1);
+        if (leastUncertain) {
+          const nextMap = new Map(currentCounts);
+          const cur = nextMap.get(leastUncertain.m.id) ?? 2;
+          nextMap.set(leastUncertain.m.id, (cur - 1) as 1 | 2);
+          tryMove(activeFilters, nextMap);
+        }
+      }
+
       moves.sort((a, b) => a.fit - b.fit);
       const bestMove = moves[0];
-      if (!bestMove || bestMove.fit >= curFit - 0.01) {
-        // If no move improved fit directly (e.g. pick downgrade went slightly below minCols),
-        // pick the move that got below maxCols with closest count so the next step can relax filters cleanly
+      if (!bestMove) break;
+
+      if (bestMove.fit < currentFit - 0.01) {
+        currentCounts = bestMove.counts;
+        selections = bestMove.selections;
+        activeFilters = bestMove.filters;
+        result = bestMove.res;
+        currentFit = bestMove.fit;
+      } else if (curCols > maxCols) {
         const belowMax = moves.filter((m) => m.res.columns.length <= maxCols);
         if (belowMax.length > 0) {
-          belowMax.sort((a, b) => b.res.columns.length - a.res.columns.length);
+          belowMax.sort((a, b) => a.fit - b.fit);
           const jump = belowMax[0];
           currentCounts = jump.counts;
           selections = jump.selections;
           activeFilters = jump.filters;
           result = jump.res;
+          currentFit = jump.fit;
         } else {
           break;
         }
       } else {
-        currentCounts = bestMove.counts;
-        selections = bestMove.selections;
-        activeFilters = bestMove.filters;
-        result = bestMove.res;
+        break;
       }
     } else {
-      // curCols < minCols:
-      // A) Try relaxing filters first when pool has filtered combinations excluded
+      // curCols < minCols: relax tight bounds or promote an uncertain match
       if (activeFilters.totalSurpMax < 15) {
         tryMove({ ...activeFilters, totalSurpMax: activeFilters.totalSurpMax + 1 }, currentCounts);
       }
       if (activeFilters.totalSurpMin > 0) {
         tryMove({ ...activeFilters, totalSurpMin: activeFilters.totalSurpMin - 1 }, currentCounts);
       }
-      if (activeFilters.drawMax < 12) {
+      if (activeFilters.drawMax < (strategy === 'contrarian' ? 6 : 4)) {
         tryMove({ ...activeFilters, drawMax: activeFilters.drawMax + 1 }, currentCounts);
       }
       if (activeFilters.drawMin > 0) {
@@ -607,22 +997,10 @@ function buildVariantForProfile(params: {
       if (activeFilters.upsetMax < 10) {
         tryMove({ ...activeFilters, upsetMax: activeFilters.upsetMax + 1 }, currentCounts);
       }
-      if (activeFilters.customMin > 0) {
-        tryMove({ ...activeFilters, customMin: activeFilters.customMin - 1 }, currentCounts);
-      }
-      if (activeFilters.customMax < 6) {
-        tryMove({ ...activeFilters, customMax: activeFilters.customMax + 1 }, currentCounts);
-      }
-      if (activeFilters.trSurpMin > 0) {
-        tryMove({ ...activeFilters, trSurpMin: activeFilters.trSurpMin - 1 }, currentCounts);
-      }
-      if (activeFilters.euSurpMin > 0) {
-        tryMove({ ...activeFilters, euSurpMin: activeFilters.euSurpMin - 1 }, currentCounts);
-      }
       if (activeFilters.maxSeq1 < 6) {
         tryMove({ ...activeFilters, maxSeq1: activeFilters.maxSeq1 + 1 }, currentCounts);
       }
-      if (activeFilters.maxSeqX < 4) {
+      if (activeFilters.maxSeqX < 3) {
         tryMove({ ...activeFilters, maxSeqX: activeFilters.maxSeqX + 1 }, currentCounts);
       }
       if (activeFilters.maxSeq2 < 5) {
@@ -649,7 +1027,6 @@ function buildVariantForProfile(params: {
         );
       }
 
-      // B) Promote an uncertain match (1->2 preferred for focused, 1->2 or 2->3 for others)
       const promote =
         profile === 'focused'
           ? [...byUncertainty].find((item) => (currentCounts.get(item.m.id) ?? 1) === 1) ??
@@ -665,44 +1042,37 @@ function buildVariantForProfile(params: {
 
       moves.sort((a, b) => a.fit - b.fit);
       const bestMove = moves[0];
-      const curFit = scoreBudgetFit(curCols, minCols, maxCols, targetCols, result.rawTotal);
-
       if (!bestMove) break;
-      if (bestMove.fit < curFit) {
+
+      if (bestMove.fit < currentFit) {
         currentCounts = bestMove.counts;
         selections = bestMove.selections;
         activeFilters = bestMove.filters;
         result = bestMove.res;
+        currentFit = bestMove.fit;
       } else {
-        // Accept a promote/relax move that lifts columns above minCols so next iteration can trim into range
         const aboveMin = moves.filter((m) => m.res.columns.length >= minCols);
         if (aboveMin.length > 0) {
-          aboveMin.sort((a, b) => a.res.columns.length - b.res.columns.length);
+          aboveMin.sort((a, b) => a.fit - b.fit);
           const lift = aboveMin[0];
           currentCounts = lift.counts;
           selections = lift.selections;
           activeFilters = lift.filters;
           result = lift.res;
+          currentFit = lift.fit;
         } else {
           break;
         }
       }
     }
 
-    const newFit = scoreBudgetFit(
-      result.columns.length,
-      minCols,
-      maxCols,
-      targetCols,
-      result.rawTotal
-    );
-    if (newFit < bestState.fit) {
+    if (currentFit < bestState.fit) {
       bestState = {
         counts: new Map(currentCounts),
         selections,
         filters: activeFilters,
         result,
-        fit: newFit
+        fit: currentFit
       };
     }
   }
@@ -722,16 +1092,29 @@ function buildVariantForProfile(params: {
   const eliminatedPct =
     rawCount > 0 ? Math.max(0, Math.round(((rawCount - filteredCount) / rawCount) * 1000) / 10) : 0;
 
-  const modeLabel = SYSTEM_MODE_LABELS[fixedMode];
-  const appliedFiltersSummary =
-    profile === 'focused'
-      ? `Mod: ${modeLabel} · ${finalKapali}K · ${finalCifte}Ç · ${finalBanko}B | Hafif Filtre: Sürpriz ${activeFilters.totalSurpMin}–${activeFilters.totalSurpMax} · Beraberlik ≤${activeFilters.drawMax} · Ardışık (1≤${activeFilters.maxSeq1}, X≤${activeFilters.maxSeqX}, 2≤${activeFilters.maxSeq2})`
-      : `Mod: ${modeLabel} · ${finalKapali}K · ${finalCifte}Ç · ${finalBanko}B | Sürpriz ${activeFilters.totalSurpMin}–${activeFilters.totalSurpMax} · Beraberlik ${activeFilters.drawMin}–${activeFilters.drawMax} · Ters ${activeFilters.upsetMin}–${activeFilters.upsetMax} · Ardışık (1≤${activeFilters.maxSeq1}, X≤${activeFilters.maxSeqX}, 2≤${activeFilters.maxSeq2})`;
+  const appliedFiltersSummary = formatAppliedFiltersSummary(profile, fixedMode, activeFilters, {
+    kapali: finalKapali,
+    cifte: finalCifte,
+    banko: finalBanko
+  });
+
+  const comment = buildProfileStrategyComment({
+    profile,
+    systemMode: fixedMode,
+    strategy,
+    matches,
+    selections,
+    columns: finalCols,
+    filters: activeFilters,
+    byUncertainty,
+    geminiCoupon
+  });
 
   return {
     profile,
-    title: meta[profile].title,
-    subtitle: meta[profile].subtitle,
+    title: PROFILE_META[profile].title,
+    subtitle: PROFILE_META[profile].subtitle,
+    comment,
     selections,
     columns: finalCols,
     appliedFilters: { ...activeFilters },
@@ -758,6 +1141,7 @@ export function selectAiProfile(
   return {
     ...data,
     activeProfile: profile,
+    comment: chosen.comment ?? data.comment,
     selections: chosen.selections,
     columns: chosen.columns,
     appliedFilters: chosen.appliedFilters,
@@ -789,7 +1173,7 @@ export function buildAiCoupon(params: AiGenerationParams): AiCouponData {
   const maxCols = Math.max(minCols, Math.floor(maxTL / safeUnit));
   const targetCols = Math.round((minCols + maxCols) / 2);
 
-  const evaluated = evaluateMatchUncertainties(matches, ytChannels, geminiCoupon);
+  const evaluated = evaluateMatchUncertainties(matches, ytChannels, geminiCoupon, strategy);
   const byUncertainty = [...evaluated].sort((a, b) => b.uncertainty - a.uncertainty);
 
   const make = (profile: AiFilterProfile) =>
@@ -823,6 +1207,7 @@ export function buildAiCoupon(params: AiGenerationParams): AiCouponData {
     minTL,
     maxTL,
     strategy,
+    comment: active.comment,
     activeProfile: active.profile,
     variants,
     appliedFilters: active.appliedFilters,

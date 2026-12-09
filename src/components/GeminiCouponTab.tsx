@@ -1,10 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Copy,
   ExternalLink,
+  FileText,
   Filter,
   Loader2,
   Lock,
@@ -14,8 +15,14 @@ import {
   Unlock,
   Wand2
 } from 'lucide-react';
-import { createDefaultFilters } from '../data/initialWeek21';
-import { generateFilteredColumns, PICK_OPTIONS } from '../engine/totoEngine';
+import { createDefaultFilters } from '../data/defaultBulletin';
+import {
+  evaluateTrapRisk,
+  generateFilteredColumns,
+  getBlendedWeights,
+  getDefaultFavorite,
+  PICK_OPTIONS
+} from '../engine/totoEngine';
 import {
   FilterConfig,
   GeminiCouponData,
@@ -26,6 +33,8 @@ import {
   SystemMode,
   YouTubeChannel
 } from '../types/toto';
+import { apiFetch } from '../utils/api';
+import { copyToClipboard } from '../utils/clipboard';
 import { TeamCrest } from './TeamCrest';
 
 interface GeminiCouponTabProps {
@@ -42,6 +51,11 @@ interface GeminiCouponTabProps {
     systemMode: SystemMode;
   }) => void;
   onShowToast: (msg: string) => void;
+  lastManualUpdateISO?: string | null;
+  isUpdatingData?: boolean;
+  onManualUpdateData?: () => void;
+  isAdmin?: boolean;
+  onRequestAdminLogin?: () => void;
 }
 
 const BUDGET_PRESETS: { label: string; min: number; max: number }[] = [
@@ -77,11 +91,11 @@ function createBalancedGeminiFilters(matches: MatchItem[]): FilterConfig {
   return {
     ...base,
     totalSurpMin: 0,
-    totalSurpMax: 10,
+    totalSurpMax: 8,
     drawMin: 0,
-    drawMax: 8,
+    drawMax: 4,
     upsetMin: 0,
-    upsetMax: 6,
+    upsetMax: 5,
     homeMin: 1,
     homeMax: 13,
     awayMin: 0,
@@ -89,7 +103,7 @@ function createBalancedGeminiFilters(matches: MatchItem[]): FilterConfig {
     trSurpMin: 0,
     euSurpMin: 0,
     maxSeq1: 5,
-    maxSeqX: 3,
+    maxSeqX: 2,
     maxSeq2: 4,
     seqExcludeBanko: true
   };
@@ -156,24 +170,53 @@ function calibrateFiltersToBudget(
 
     let nextCand: FilterConfig | null = null;
     if (res.columns.length > maxCols) {
-      if (candidate.totalSurpMax > candidate.totalSurpMin + 1) {
-        nextCand = { ...candidate, totalSurpMax: candidate.totalSurpMax - 1 };
-      } else if (candidate.drawMax > candidate.drawMin + 1) {
-        nextCand = { ...candidate, drawMax: candidate.drawMax - 1 };
-      } else if (candidate.upsetMax > candidate.upsetMin) {
-        nextCand = { ...candidate, upsetMax: candidate.upsetMax - 1 };
-      } else if (candidate.maxSeq1 > 2) {
+      let actMaxDraw = 0;
+      let actMaxSurp = 0;
+      let actMaxUpset = 0;
+      for (const col of res.columns) {
+        let d = 0;
+        let s = 0;
+        let u = 0;
+        for (let i = 0; i < matches.length; i++) {
+          const o = col[i];
+          const fav = getDefaultFavorite(matches[i]);
+          if (o === 'X') d++;
+          if (o !== fav) s++;
+          if (o !== 'X' && o !== fav) u++;
+        }
+        if (d > actMaxDraw) actMaxDraw = d;
+        if (s > actMaxSurp) actMaxSurp = s;
+        if (u > actMaxUpset) actMaxUpset = u;
+      }
+
+      const targetDrawMax = Math.min(candidate.drawMax - 1, Math.max(0, actMaxDraw - 1));
+      const targetSurpMax = Math.min(candidate.totalSurpMax - 1, Math.max(0, actMaxSurp - 1));
+      const targetUpsetMax = Math.min(candidate.upsetMax - 1, Math.max(0, actMaxUpset - 1));
+
+      if (targetDrawMax >= Math.max(candidate.drawMin, 2) && targetDrawMax < candidate.drawMax) {
+        nextCand = { ...candidate, drawMax: targetDrawMax };
+      } else if (
+        targetUpsetMax >= Math.max(candidate.upsetMin, 1) &&
+        targetUpsetMax < candidate.upsetMax
+      ) {
+        nextCand = { ...candidate, upsetMax: targetUpsetMax };
+      } else if (
+        targetSurpMax >= Math.max(candidate.totalSurpMin + 1, 2) &&
+        targetSurpMax < candidate.totalSurpMax
+      ) {
+        nextCand = { ...candidate, totalSurpMax: targetSurpMax };
+      } else if (candidate.maxSeqX > 1) {
+        nextCand = { ...candidate, maxSeqX: candidate.maxSeqX - 1 };
+      } else if (candidate.maxSeq1 > 4) {
         nextCand = { ...candidate, maxSeq1: candidate.maxSeq1 - 1 };
-      } else if (candidate.homeMax > candidate.homeMin + 1) {
+      } else if (candidate.homeMax > candidate.homeMin + 2) {
         nextCand = { ...candidate, homeMax: candidate.homeMax - 1 };
-      } else if (candidate.awayMax > candidate.awayMin + 1) {
+      } else if (candidate.awayMax > candidate.awayMin + 2) {
         nextCand = { ...candidate, awayMax: candidate.awayMax - 1 };
-      } else if (candidate.maxSeq2 > 2) {
+      } else if (candidate.maxSeq2 > 3) {
         nextCand = { ...candidate, maxSeq2: candidate.maxSeq2 - 1 };
-      } else if (candidate.totalSurpMin < candidate.totalSurpMax) {
-        nextCand = { ...candidate, totalSurpMin: candidate.totalSurpMin + 1 };
-      } else if (candidate.drawMin < candidate.drawMax) {
-        nextCand = { ...candidate, drawMin: candidate.drawMin + 1 };
+      } else if (candidate.drawMax > Math.max(candidate.drawMin, 1)) {
+        nextCand = { ...candidate, drawMax: candidate.drawMax - 1 };
       }
     } else {
       if (candidate.totalSurpMax < 15) {
@@ -216,6 +259,56 @@ function calibrateFiltersToBudget(
   return { filters: candidate, columnsCount: res.columns.length };
 }
 
+interface GeminiBoundInputProps {
+  value: number;
+  min: number;
+  max: number;
+  ariaLabel: string;
+  onCommit: (val: number) => void;
+  className?: string;
+}
+
+const GeminiBoundInput: React.FC<GeminiBoundInputProps> = ({
+  value,
+  min,
+  max,
+  ariaLabel,
+  onCommit,
+  className = ''
+}) => {
+  const [draft, setDraft] = useState(String(value));
+
+  useEffect(() => {
+    setDraft(String(value));
+  }, [value]);
+
+  return (
+    <input
+      type="text"
+      inputMode="numeric"
+      aria-label={ariaLabel}
+      value={draft}
+      onChange={(e) => {
+        const clean = e.target.value.replace(/[^\d]/g, '');
+        setDraft(clean);
+        if (clean !== '') {
+          const parsed = parseInt(clean, 10);
+          if (Number.isFinite(parsed)) {
+            onCommit(Math.max(min, Math.min(max, parsed)));
+          }
+        }
+      }}
+      onBlur={() => {
+        const parsed = parseInt(draft, 10);
+        const finalVal = Number.isFinite(parsed) ? Math.max(min, Math.min(max, parsed)) : value;
+        setDraft(String(finalVal));
+        if (finalVal !== value) onCommit(finalVal);
+      }}
+      className={className}
+    />
+  );
+};
+
 export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
   currentMatches,
   ytChannels,
@@ -224,7 +317,12 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
   onUpdateGeminiCoupon,
   onSaveToPool,
   onLoadToBulletin,
-  onShowToast
+  onShowToast,
+  lastManualUpdateISO = null,
+  isUpdatingData = false,
+  onManualUpdateData,
+  isAdmin = true,
+  onRequestAdminLogin
 }) => {
   const [minTL, setMinTL] = useState<number>(geminiCoupon?.minTL || 300);
   const [maxTL, setMaxTL] = useState<number>(geminiCoupon?.maxTL || 400);
@@ -253,6 +351,22 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
   const [couponName, setCouponName] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [manualBulletinText, setManualBulletinText] = useState('');
+  const [manualBoxOpen, setManualBoxOpen] = useState(false);
+  const manualBoxRef = useRef<HTMLDivElement | null>(null);
+
+  const currentMatchesSig = useMemo(
+    () => currentMatches.map((m) => `${m.home}|${m.away}`).join(','),
+    [currentMatches]
+  );
+
+  useEffect(() => {
+    if (!geminiCoupon) {
+      setFilters(createBalancedGeminiFilters(currentMatches));
+      setPreSelections({});
+      setLockedIds(new Set());
+    }
+  }, [currentMatchesSig, geminiCoupon, currentMatches]);
 
   const commitBudgetInputs = (rawMin = minInput, rawMax = maxInput) => {
     const parsedMin = parseInt(rawMin, 10);
@@ -269,6 +383,9 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
     setMaxTL(nextMax);
     setMinInput(String(nextMin));
     setMaxInput(String(nextMax));
+    if (geminiCoupon && (geminiCoupon.minTL !== nextMin || geminiCoupon.maxTL !== nextMax)) {
+      onUpdateGeminiCoupon({ ...geminiCoupon, minTL: nextMin, maxTL: nextMax });
+    }
     return { nextMin, nextMax };
   };
 
@@ -376,6 +493,10 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
   }, [geminiCoupon, engineMatches, filters, systemMode, ytChannels]);
 
   const handleToggleMatchPick = (matchId: number, opt: PickOption) => {
+    if (!isAdmin) {
+      onShowToast('Vitrin kuponu misafir modunda salt okunurdur. Düzenlemek için Bültene Aktar kullanın.');
+      return;
+    }
     if (geminiCoupon) {
       const current = geminiCoupon.selections[matchId] ?? [];
       const exists = current.includes(opt);
@@ -424,6 +545,10 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
   };
 
   const handleToggleLock = (matchId: number) => {
+    if (!isAdmin) {
+      onShowToast('Maç kilitleme ve yeni Gemini üretimi yalnızca Yetkili modunda aktiftir.');
+      return;
+    }
     setLockedIds((prev) => {
       const next = new Set(prev);
       if (next.has(matchId)) {
@@ -451,6 +576,27 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
     setFilters(next);
     if (geminiCoupon) {
       onUpdateGeminiCoupon({ ...geminiCoupon, filters: next });
+    }
+  };
+
+  const handleUpdatePair = (
+    minKey: keyof FilterConfig,
+    maxKey: keyof FilterConfig,
+    which: 'min' | 'max',
+    val: number
+  ) => {
+    const curMin = filters[minKey] as number;
+    const curMax = filters[maxKey] as number;
+    if (which === 'min') {
+      handleUpdateFilter({
+        [minKey]: val,
+        [maxKey]: Math.max(val, curMax)
+      } as Partial<FilterConfig>);
+    } else {
+      handleUpdateFilter({
+        [minKey]: Math.min(curMin, val),
+        [maxKey]: val
+      } as Partial<FilterConfig>);
     }
   };
 
@@ -492,7 +638,18 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
     );
   };
 
-  const handleGenerateWithGemini = async (forceRefresh = false) => {
+  const handleGenerateWithGemini = async (forceRefresh = false, useManualBulletin = false) => {
+    if (!isAdmin) {
+      onRequestAdminLogin?.();
+      onShowToast('Canlı Gemini kupon üretimi yalnızca Yetkili modunda aktiftir.');
+      return;
+    }
+    const trimmedManual = manualBulletinText.trim();
+    if (useManualBulletin && trimmedManual.length < 20) {
+      onShowToast("Lütfen önce Nesine'den kopyaladığınız 15 maçlık bülten metnini yapıştırın.");
+      return;
+    }
+
     const { nextMin, nextMax } = commitBudgetInputs();
     const activeCombo = selectedCombo;
 
@@ -527,35 +684,56 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
         if (p && p.length > 0) lockedPicks[id] = p;
       });
 
-      const res = await fetch('/api/gemini/coupon', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          minTL: nextMin,
-          maxTL: nextMax,
-          unitPrice,
-          strategy,
-          clientDate: todayStr,
-          lockedPicks,
-          targetDoubles: activeCombo ? activeCombo.doubles : null,
-          targetTriples: activeCombo ? activeCombo.triples : null,
-          forceRefresh,
-          filterSummary: {
-            systemMode,
-            totalSurpMin: filters.totalSurpMin,
-            totalSurpMax: filters.totalSurpMax,
-            drawMin: filters.drawMin,
-            drawMax: filters.drawMax,
-            upsetMin: filters.upsetMin,
-            upsetMax: filters.upsetMax,
-            maxSeq1: filters.maxSeq1,
-            maxSeqX: filters.maxSeqX,
-            maxSeq2: filters.maxSeq2
-          }
-        })
-      });
+      const compactCurrentMatches = !useManualBulletin && currentMatches.length === 15
+        ? currentMatches.map((m) => ({
+            id: m.id,
+            home: m.home,
+            away: m.away,
+            league: m.league,
+            date: m.date
+          }))
+        : undefined;
 
-      const payload = (await res.json()) as {
+      let res: Response;
+      try {
+        res = await apiFetch('/api/gemini/coupon', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            minTL: nextMin,
+            maxTL: nextMax,
+            unitPrice,
+            strategy,
+            clientDate: todayStr,
+            lockedPicks,
+            targetDoubles: activeCombo ? activeCombo.doubles : null,
+            targetTriples: activeCombo ? activeCombo.triples : null,
+            forceRefresh: useManualBulletin ? true : forceRefresh,
+            manualBulletinText: useManualBulletin ? trimmedManual : undefined,
+            currentMatches: compactCurrentMatches,
+            filterSummary: {
+              systemMode,
+              totalSurpMin: filters.totalSurpMin,
+              totalSurpMax: filters.totalSurpMax,
+              drawMin: filters.drawMin,
+              drawMax: filters.drawMax,
+              upsetMin: filters.upsetMin,
+              upsetMax: filters.upsetMax,
+              maxSeq1: filters.maxSeq1,
+              maxSeqX: filters.maxSeqX,
+              maxSeq2: filters.maxSeq2
+            }
+          })
+        });
+      } catch {
+        const msg = 'Sunucuya erişilemedi. Bağlantınızı kontrol edip tekrar deneyin.';
+        setErrorMsg(msg);
+        onShowToast(msg);
+        return;
+      }
+
+      const rawBody = await res.text();
+      let payload: {
         error?: string;
         weekTitle?: string;
         strategySummary?: string;
@@ -566,10 +744,21 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
         cachedAtISO?: string;
         matches?: GeminiCouponData['matches'];
         groundingSources?: GeminiGroundingSource[];
-      };
+      } = {};
+      try {
+        payload = rawBody ? (JSON.parse(rawBody) as typeof payload) : {};
+      } catch {
+        const msg = `Sunucudan beklenmeyen yanıt alındı (HTTP ${res.status}). Lütfen tekrar deneyin.`;
+        setErrorMsg(msg);
+        onShowToast(msg);
+        return;
+      }
 
       if (!res.ok || !payload.matches || payload.matches.length !== 15) {
-        const msg = payload?.error || 'Gemini güncel kupon oluşturulamadı.';
+        const msg = payload?.error || `Gemini güncel kupon oluşturulamadı (HTTP ${res.status}).`;
+        if (!useManualBulletin && (res.status === 429 || msg.includes('429') || msg.toLowerCase().includes('kota'))) {
+          setManualBoxOpen(true);
+        }
         setErrorMsg(msg);
         onShowToast(msg);
         return;
@@ -580,19 +769,24 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
         nextSelections[m.id] = m.picks;
       });
 
-      const nextEngineMatches: MatchItem[] = payload.matches.map((gm) => ({
-        id: gm.id,
-        league: gm.league,
-        date: gm.date,
-        home: gm.home,
-        away: gm.away,
-        pct: gm.pct,
-        standings: { home: gm.league === 'TR' ? 'Süper Lig' : 'Avrupa / Diğer', away: '' },
-        form: { home: ['G', 'B', 'G', 'B', 'M'], away: ['B', 'G', 'M', 'G', 'B'] },
-        highlights: gm.analysis && gm.analysis.length > 0 ? gm.analysis : [gm.reason],
-        missing: { home: '', away: '' },
-        note: gm.reason
-      }));
+      const nextEngineMatches: MatchItem[] = payload.matches.map((gm, idx) => {
+        const base = !useManualBulletin ? currentMatches.find((m) => m.id === gm.id) ?? currentMatches[idx] : undefined;
+        return {
+          id: gm.id,
+          league: gm.league,
+          date: gm.date,
+          home: gm.home,
+          away: gm.away,
+          pct: gm.pct,
+          standings: base?.standings ?? { home: gm.league === 'TR' ? 'Süper Lig' : 'Avrupa / Diğer', away: '' },
+          form: base?.form ?? { home: ['G', 'B', 'G', 'B', 'M'], away: ['B', 'G', 'M', 'G', 'B'] },
+          last5: base?.last5,
+          highlights: gm.analysis && gm.analysis.length > 0 ? gm.analysis : [gm.reason],
+          missing: base?.missing ?? { home: '', away: '' },
+          lineups: base?.lineups,
+          note: gm.reason
+        };
+      });
 
       let appliedFilters = filters;
       let appliedSystemMode = systemMode;
@@ -617,12 +811,36 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
         appliedFilters = calibrated.filters;
         setFilters(appliedFilters);
         setSystemMode('exact');
+      } else {
+        const probe = generateFilteredColumns({
+          matches: nextEngineMatches,
+          selections: nextSelections,
+          filters,
+          customBanko: {},
+          customGroupIds: new Set<number>(),
+          systemMode,
+          ytChannels
+        });
+        if (probe.columns.length === 0) {
+          const calibrated = calibrateFiltersToBudget(
+            nextEngineMatches,
+            nextSelections,
+            createBalancedGeminiFilters(nextEngineMatches),
+            systemMode,
+            ytChannels,
+            nextMin,
+            nextMax,
+            unitPrice
+          );
+          appliedFilters = calibrated.filters;
+          setFilters(appliedFilters);
+        }
       }
 
       const nextData: GeminiCouponData = {
         weekTitle: payload.weekTitle || `Güncel Spor Toto Bülteni (${todayStr})`,
         strategySummary: payload.strategySummary || '',
-        searchDateLabel: payload.searchDateLabel || todayStr,
+        searchDateLabel: useManualBulletin ? 'Manuel' : payload.searchDateLabel || todayStr,
         generatedAtISO: payload.generatedAtISO || new Date().toISOString(),
         minTL: nextMin,
         maxTL: nextMax,
@@ -632,6 +850,7 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
         targetDoubles: activeCombo ? activeCombo.doubles : null,
         targetTriples: activeCombo ? activeCombo.triples : null,
         targetComboMode: activeCombo ? activeCombo.mode : 'auto',
+        isManual: useManualBulletin,
         matches: payload.matches,
         selections: nextSelections,
         lockedIds: Array.from(lockedIds),
@@ -650,7 +869,7 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
           : `Gemini güncel 15 maçlık kuponu hazırladı${cacheTag}.`
       );
     } catch {
-      const msg = 'Gemini servisine bağlanırken ağ hatası oluştu.';
+      const msg = 'Kupon verisi işlenirken beklenmeyen bir hata oluştu.';
       setErrorMsg(msg);
       onShowToast(msg);
     } finally {
@@ -688,8 +907,12 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
     });
     const colLines = cols.slice(0, 100).map((col, idx) => `#${idx + 1}: ${col.map((p) => PICK_LABELS[p]).join('-')}`);
     const fullText = [header, '', ...matchLines, '', 'Kolonlar:', ...colLines].join('\n');
-    navigator.clipboard?.writeText(fullText).then(() => {
-      onShowToast(`${cols.length} kolonlu Gemini kuponu panoya kopyalandı.`);
+    void copyToClipboard(fullText).then((ok) => {
+      onShowToast(
+        ok
+          ? `${cols.length} kolonlu Gemini kuponu panoya kopyalandı.`
+          : 'Pano kopyalama başarısız oldu.'
+      );
     });
   };
 
@@ -722,54 +945,139 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
       <section className="bg-white border border-slate-200/90 rounded-2xl shadow-xs overflow-hidden">
         <div className="bg-gradient-to-r from-emerald-950 via-slate-900 to-emerald-900 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-1">
-            <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300 tabular-nums">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-emerald-300 tabular-nums">
               <Sparkles className="w-3.5 h-3.5" />
-              <span>Gemini Flash · Google Arama ile Güncel Bülten</span>
-              <span aria-hidden="true">·</span>
-              <span>Tarih: {todayDisplay}</span>
+              <span>{geminiCoupon?.modelUsed || 'gemini-3.8-flash'} · Kayıtlı Bülten &amp; Kadro Analizi (Web Aramasız)</span>
+              {lastManualUpdateISO && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-emerald-100/90">
+                    Son Güncelleme:{' '}
+                    {new Date(lastManualUpdateISO).toLocaleString('tr-TR', {
+                      day: '2-digit',
+                      month: '2-digit',
+                      hour: '2-digit',
+                      minute: '2-digit'
+                    })}
+                  </span>
+                </>
+              )}
             </div>
             <h2 className="text-base sm:text-lg font-display font-bold text-white">
-              Gemini Kuponu &amp; Canlı Filtreleme Stüdyosu
+              {isAdmin
+                ? 'Gemini Canlı Analiz & Kupon Filtreleme'
+                : 'Haftanın Vitrin YZ Kuponu (Salt Okunur · Kota Harcamaz)'}
             </h2>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              disabled={isLoading}
-              onClick={() => void handleGenerateWithGemini(false)}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 shadow-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {isLoading ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Google Arama Yapılıyor...</span>
-                </>
-              ) : (
-                <>
-                  <Sparkles className="w-4 h-4" />
-                  <span>Gemini ile Güncel Kupon Oluştur</span>
-                </>
-              )}
-            </button>
+            {isAdmin ? (
+              <>
+                {onManualUpdateData && (
+                  <button
+                    type="button"
+                    disabled={isUpdatingData || isLoading}
+                    onClick={onManualUpdateData}
+                    title="Sportotobul bültenini, oranları ve kadro/sakatlık analizlerini şimdi güncelle"
+                    className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-semibold bg-white/10 hover:bg-white/20 disabled:opacity-50 text-white border border-white/25 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {isUpdatingData ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    )}
+                    <span>{isUpdatingData ? 'Güncelleniyor...' : 'Verileri Güncelle'}</span>
+                  </button>
+                )}
 
-            {geminiCoupon && (
-              <button
-                type="button"
-                disabled={isLoading}
-                onClick={() => void handleGenerateWithGemini(true)}
-                title="Önbelleği atlayıp Google Arama ile yeniden veri çeker (1 Gemini isteği kullanır)"
-                className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-[11px] font-semibold bg-white/10 hover:bg-white/20 disabled:opacity-50 text-emerald-100 border border-emerald-400/30 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Yeni Arama</span>
-              </button>
+                <button
+                  type="button"
+                  disabled={isLoading}
+                  onClick={() => void handleGenerateWithGemini(false)}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 shadow-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {isLoading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Kupon Hazırlanıyor...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-4 h-4" />
+                      <span>Kupon Yap / Oluştur</span>
+                    </>
+                  )}
+                </button>
+
+                {geminiCoupon && (
+                  <button
+                    type="button"
+                    disabled={isLoading}
+                    onClick={() => void handleGenerateWithGemini(true)}
+                    title="Önbelleği atlayıp mevcut bültenden yeni tekil Gemini kuponu üretir"
+                    className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-[11px] font-semibold bg-white/10 hover:bg-white/20 disabled:opacity-50 text-emerald-100 border border-emerald-400/30 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Yeniden Oluştur</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              onRequestAdminLogin && (
+                <button
+                  type="button"
+                  onClick={onRequestAdminLogin}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>Yeni Üretim İçin Yetkili Girişi</span>
+                </button>
+              )
             )}
           </div>
         </div>
 
         <div className="p-4 sm:p-5 space-y-4">
+          {errorMsg && (
+            <div
+              role="alert"
+              className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800 flex flex-wrap items-start justify-between gap-2.5"
+            >
+              <div className="flex items-start gap-2.5 flex-1 min-w-[220px]">
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <div className="font-bold">Gemini Kupon Üretimi Başarısız</div>
+                  <div>{errorMsg}</div>
+                </div>
+              </div>
+              {!manualBoxOpen && currentMatches.length !== 15 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setManualBoxOpen(true);
+                    manualBoxRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  }}
+                  className="px-3 py-1.5 rounded-lg text-[11px] font-bold bg-white hover:bg-red-100 text-red-800 border border-red-300 shrink-0 cursor-pointer"
+                >
+                  Bülteni Manuel Yapıştır
+                </button>
+              )}
+            </div>
+          )}
+
+          {!isAdmin && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                <strong>Sıfır Kotalı Vitrin Görünümü:</strong> Yetkili tarafından veritabanına
+                kaydedilmiş haftalık Gemini kuponu ve maç yorumları salt okunur gösterilir.
+                İsterseniz Bültene Aktar veya Kopyala butonlarını kullanabilirsiniz.
+              </span>
+            </div>
+          )}
+
           {/* Row 1: Budget Range & Presets + Strategy */}
+          {isAdmin && (
+            <>
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
             {/* Budget Selection */}
             <div className="xl:col-span-6 space-y-2.5 bg-slate-50/80 border border-slate-200/90 rounded-xl p-3.5">
@@ -839,6 +1147,9 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
                           setMaxTL(p.max);
                           setMinInput(String(p.min));
                           setMaxInput(String(p.max));
+                          if (geminiCoupon) {
+                            onUpdateGeminiCoupon({ ...geminiCoupon, minTL: p.min, maxTL: p.max });
+                          }
                         }}
                         className={`px-2 py-1 rounded-md text-[11px] font-mono font-semibold border transition-colors cursor-pointer tabular-nums ${
                           active
@@ -863,14 +1174,19 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
                 </span>
               </div>
 
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 {STRATEGY_OPTIONS.map((opt) => {
                   const active = strategy === opt.id;
                   return (
                     <button
                       key={opt.id}
                       type="button"
-                      onClick={() => setStrategy(opt.id)}
+                      onClick={() => {
+                        setStrategy(opt.id);
+                        if (geminiCoupon) {
+                          onUpdateGeminiCoupon({ ...geminiCoupon, strategy: opt.id });
+                        }
+                      }}
                       title={opt.desc}
                       className={`px-2.5 py-2 rounded-lg text-left border transition-all cursor-pointer ${
                         active
@@ -967,6 +1283,8 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
               </div>
             )}
           </div>
+            </>
+          )}
 
           {/* Row 2: Live Interactive Filter Controls */}
           <div className="border border-slate-200 rounded-xl overflow-hidden">
@@ -1025,246 +1343,239 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
             </div>
 
             {filterDrawerOpen && (
-              <div className="p-3.5 bg-white grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs tabular-nums">
-                <div className="space-y-1">
-                  <div className="text-[11px] font-semibold text-slate-600">Sürpriz Sayısı</div>
-                  <div className="flex items-center gap-1">
-                    <input
-                      type="number"
-                      aria-label="Minimum Sürpriz"
-                      min={0}
-                      max={15}
-                      value={filters.totalSurpMin}
-                      onChange={(e) =>
-                        handleUpdateFilter({
-                          totalSurpMin: Math.max(0, Math.min(15, Number(e.target.value) || 0))
-                        })
-                      }
-                      className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900"
-                    />
-                    <span className="text-slate-400">–</span>
-                    <input
-                      type="number"
-                      aria-label="Maksimum Sürpriz"
-                      min={0}
-                      max={15}
-                      value={filters.totalSurpMax}
-                      onChange={(e) =>
-                        handleUpdateFilter({
-                          totalSurpMax: Math.max(
-                            filters.totalSurpMin,
-                            Math.min(15, Number(e.target.value) || 0)
-                          )
-                        })
-                      }
-                      className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900"
-                    />
+              <div className="p-3.5 bg-white space-y-3 text-xs tabular-nums">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-semibold text-slate-600">Sürpriz Sayısı</div>
+                    <div className="flex items-center gap-1">
+                      <GeminiBoundInput
+                        ariaLabel="Minimum Sürpriz"
+                        min={0}
+                        max={15}
+                        value={filters.totalSurpMin}
+                        onCommit={(val) => handleUpdatePair('totalSurpMin', 'totalSurpMax', 'min', val)}
+                        className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900 text-center"
+                      />
+                      <span className="text-slate-400">–</span>
+                      <GeminiBoundInput
+                        ariaLabel="Maksimum Sürpriz"
+                        min={0}
+                        max={15}
+                        value={filters.totalSurpMax}
+                        onCommit={(val) => handleUpdatePair('totalSurpMin', 'totalSurpMax', 'max', val)}
+                        className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900 text-center"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-semibold text-slate-600">Beraberlik (0/X)</div>
+                    <div className="flex items-center gap-1">
+                      <GeminiBoundInput
+                        ariaLabel="Minimum Beraberlik"
+                        min={0}
+                        max={15}
+                        value={filters.drawMin}
+                        onCommit={(val) => handleUpdatePair('drawMin', 'drawMax', 'min', val)}
+                        className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900 text-center"
+                      />
+                      <span className="text-slate-400">–</span>
+                      <GeminiBoundInput
+                        ariaLabel="Maksimum Beraberlik"
+                        min={0}
+                        max={15}
+                        value={filters.drawMax}
+                        onCommit={(val) => handleUpdatePair('drawMin', 'drawMax', 'max', val)}
+                        className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900 text-center"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-semibold text-slate-600">Ters Sürpriz</div>
+                    <div className="flex items-center gap-1">
+                      <GeminiBoundInput
+                        ariaLabel="Minimum Ters Sürpriz"
+                        min={0}
+                        max={15}
+                        value={filters.upsetMin}
+                        onCommit={(val) => handleUpdatePair('upsetMin', 'upsetMax', 'min', val)}
+                        className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900 text-center"
+                      />
+                      <span className="text-slate-400">–</span>
+                      <GeminiBoundInput
+                        ariaLabel="Maksimum Ters Sürpriz"
+                        min={0}
+                        max={15}
+                        value={filters.upsetMax}
+                        onCommit={(val) => handleUpdatePair('upsetMin', 'upsetMax', 'max', val)}
+                        className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900 text-center"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-semibold text-slate-600">Ev Sahibi (1)</div>
+                    <div className="flex items-center gap-1">
+                      <GeminiBoundInput
+                        ariaLabel="Minimum Ev Galibiyeti"
+                        min={0}
+                        max={15}
+                        value={filters.homeMin}
+                        onCommit={(val) => handleUpdatePair('homeMin', 'homeMax', 'min', val)}
+                        className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900 text-center"
+                      />
+                      <span className="text-slate-400">–</span>
+                      <GeminiBoundInput
+                        ariaLabel="Maksimum Ev Galibiyeti"
+                        min={0}
+                        max={15}
+                        value={filters.homeMax}
+                        onCommit={(val) => handleUpdatePair('homeMin', 'homeMax', 'max', val)}
+                        className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900 text-center"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-semibold text-slate-600">Deplasman (2)</div>
+                    <div className="flex items-center gap-1">
+                      <GeminiBoundInput
+                        ariaLabel="Minimum Deplasman"
+                        min={0}
+                        max={15}
+                        value={filters.awayMin}
+                        onCommit={(val) => handleUpdatePair('awayMin', 'awayMax', 'min', val)}
+                        className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900 text-center"
+                      />
+                      <span className="text-slate-400">–</span>
+                      <GeminiBoundInput
+                        ariaLabel="Maksimum Deplasman"
+                        min={0}
+                        max={15}
+                        value={filters.awayMax}
+                        onCommit={(val) => handleUpdatePair('awayMin', 'awayMax', 'max', val)}
+                        className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900 text-center"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-semibold text-slate-600">Ardışık Maks (1/0/2)</div>
+                    <div className="grid grid-cols-3 gap-1">
+                      <GeminiBoundInput
+                        ariaLabel="Ardışık Maks 1"
+                        min={1}
+                        max={15}
+                        value={filters.maxSeq1}
+                        onCommit={(val) => handleUpdateFilter({ maxSeq1: val })}
+                        className="w-full px-1.5 py-1 rounded border border-slate-300 font-mono font-bold text-center text-emerald-700"
+                      />
+                      <GeminiBoundInput
+                        ariaLabel="Ardışık Maks 0"
+                        min={1}
+                        max={15}
+                        value={filters.maxSeqX}
+                        onCommit={(val) => handleUpdateFilter({ maxSeqX: val })}
+                        className="w-full px-1.5 py-1 rounded border border-slate-300 font-mono font-bold text-center text-amber-700"
+                      />
+                      <GeminiBoundInput
+                        ariaLabel="Ardışık Maks 2"
+                        min={1}
+                        max={15}
+                        value={filters.maxSeq2}
+                        onCommit={(val) => handleUpdateFilter({ maxSeq2: val })}
+                        className="w-full px-1.5 py-1 rounded border border-slate-300 font-mono font-bold text-center text-blue-700"
+                      />
+                    </div>
                   </div>
                 </div>
 
-                <div className="space-y-1">
-                  <div className="text-[11px] font-semibold text-slate-600">Beraberlik (0/X)</div>
-                  <div className="flex items-center gap-1">
-                    <input
-                      type="number"
-                      aria-label="Minimum Beraberlik"
-                      min={0}
-                      max={15}
-                      value={filters.drawMin}
-                      onChange={(e) =>
-                        handleUpdateFilter({
-                          drawMin: Math.max(0, Math.min(15, Number(e.target.value) || 0))
-                        })
-                      }
-                      className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900"
-                    />
-                    <span className="text-slate-400">–</span>
-                    <input
-                      type="number"
-                      aria-label="Maksimum Beraberlik"
-                      min={0}
-                      max={15}
-                      value={filters.drawMax}
-                      onChange={(e) =>
-                        handleUpdateFilter({
-                          drawMax: Math.max(
-                            filters.drawMin,
-                            Math.min(15, Number(e.target.value) || 0)
-                          )
-                        })
-                      }
-                      className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900"
-                    />
+                {generation && generation.rawTotal > 1 && generation.filteredBeforeReduce === generation.rawTotal && (
+                  <div className="text-[11px] text-amber-700 bg-amber-50/70 border border-amber-200 rounded-lg px-3 py-1.5">
+                    Mevcut {generation.rawTotal.toLocaleString('tr-TR')} ham kolonun tamamı şu anki sınırlardan geçiyor. Tutarı aşağı çekmek için Sürpriz Maks veya Beraberlik Maks değerini düşürün ya da “Bütçeye Sığdır” butonuna basın.
                   </div>
-                </div>
+                )}
+              </div>
+            )}
+          </div>
 
-                <div className="space-y-1">
-                  <div className="text-[11px] font-semibold text-slate-600">Ters Sürpriz</div>
-                  <div className="flex items-center gap-1">
-                    <input
-                      type="number"
-                      aria-label="Minimum Ters Sürpriz"
-                      min={0}
-                      max={15}
-                      value={filters.upsetMin}
-                      onChange={(e) =>
-                        handleUpdateFilter({
-                          upsetMin: Math.max(0, Math.min(15, Number(e.target.value) || 0))
-                        })
-                      }
-                      className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900"
-                    />
-                    <span className="text-slate-400">–</span>
-                    <input
-                      type="number"
-                      aria-label="Maksimum Ters Sürpriz"
-                      min={0}
-                      max={15}
-                      value={filters.upsetMax}
-                      onChange={(e) =>
-                        handleUpdateFilter({
-                          upsetMax: Math.max(
-                            filters.upsetMin,
-                            Math.min(15, Number(e.target.value) || 0)
-                          )
-                        })
-                      }
-                      className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900"
-                    />
-                  </div>
-                </div>
+          {/* Row 3: Manual Bulletin Paste Mode (No googleSearch quota, Admin only) */}
+          {isAdmin && (
+          <div
+            ref={manualBoxRef}
+            className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50/70"
+          >
+            <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white">
+              <button
+                type="button"
+                onClick={() => setManualBoxOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800 cursor-pointer"
+              >
+                <FileText className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Bülteni Manuel Yapıştır (Arama Kotasız Mod)</span>
+                <span className="text-[11px] font-normal text-slate-500">
+                  ({manualBoxOpen ? 'Gizle' : 'Aç'})
+                </span>
+              </button>
+              <span className="text-[11px] text-slate-500">
+                Google Arama kapalı · Direkt yapıştırılan Nesine bülteninden kupon üretir
+              </span>
+            </div>
 
-                <div className="space-y-1">
-                  <div className="text-[11px] font-semibold text-slate-600">Ev Sahibi (1)</div>
-                  <div className="flex items-center gap-1">
-                    <input
-                      type="number"
-                      aria-label="Minimum Ev Galibiyeti"
-                      min={0}
-                      max={15}
-                      value={filters.homeMin}
-                      onChange={(e) =>
-                        handleUpdateFilter({
-                          homeMin: Math.max(0, Math.min(15, Number(e.target.value) || 0))
-                        })
-                      }
-                      className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900"
-                    />
-                    <span className="text-slate-400">–</span>
-                    <input
-                      type="number"
-                      aria-label="Maksimum Ev Galibiyeti"
-                      min={0}
-                      max={15}
-                      value={filters.homeMax}
-                      onChange={(e) =>
-                        handleUpdateFilter({
-                          homeMax: Math.max(
-                            filters.homeMin,
-                            Math.min(15, Number(e.target.value) || 0)
-                          )
-                        })
-                      }
-                      className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900"
-                    />
-                  </div>
-                </div>
-
-                <div className="space-y-1">
-                  <div className="text-[11px] font-semibold text-slate-600">Deplasman (2)</div>
-                  <div className="flex items-center gap-1">
-                    <input
-                      type="number"
-                      aria-label="Minimum Deplasman"
-                      min={0}
-                      max={15}
-                      value={filters.awayMin}
-                      onChange={(e) =>
-                        handleUpdateFilter({
-                          awayMin: Math.max(0, Math.min(15, Number(e.target.value) || 0))
-                        })
-                      }
-                      className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900"
-                    />
-                    <span className="text-slate-400">–</span>
-                    <input
-                      type="number"
-                      aria-label="Maksimum Deplasman"
-                      min={0}
-                      max={15}
-                      value={filters.awayMax}
-                      onChange={(e) =>
-                        handleUpdateFilter({
-                          awayMax: Math.max(
-                            filters.awayMin,
-                            Math.min(15, Number(e.target.value) || 0)
-                          )
-                        })
-                      }
-                      className="w-full px-2 py-1 rounded border border-slate-300 font-mono font-bold text-slate-900"
-                    />
-                  </div>
-                </div>
-
-                <div className="space-y-1">
-                  <div className="text-[11px] font-semibold text-slate-600">Ardışık Maks (1/0/2)</div>
-                  <div className="grid grid-cols-3 gap-1">
-                    <input
-                      type="number"
-                      aria-label="Ardışık Maks 1"
-                      min={1}
-                      max={15}
-                      value={filters.maxSeq1}
-                      onChange={(e) =>
-                        handleUpdateFilter({
-                          maxSeq1: Math.max(1, Math.min(15, Number(e.target.value) || 1))
-                        })
-                      }
-                      className="w-full px-1.5 py-1 rounded border border-slate-300 font-mono font-bold text-center text-emerald-700"
-                    />
-                    <input
-                      type="number"
-                      aria-label="Ardışık Maks 0"
-                      min={1}
-                      max={15}
-                      value={filters.maxSeqX}
-                      onChange={(e) =>
-                        handleUpdateFilter({
-                          maxSeqX: Math.max(1, Math.min(15, Number(e.target.value) || 1))
-                        })
-                      }
-                      className="w-full px-1.5 py-1 rounded border border-slate-300 font-mono font-bold text-center text-amber-700"
-                    />
-                    <input
-                      type="number"
-                      aria-label="Ardışık Maks 2"
-                      min={1}
-                      max={15}
-                      value={filters.maxSeq2}
-                      onChange={(e) =>
-                        handleUpdateFilter({
-                          maxSeq2: Math.max(1, Math.min(15, Number(e.target.value) || 1))
-                        })
-                      }
-                      className="w-full px-1.5 py-1 rounded border border-slate-300 font-mono font-bold text-center text-blue-700"
-                    />
+            {manualBoxOpen && (
+              <div className="p-3.5 space-y-2.5">
+                <label htmlFor="manual-bulletin-textarea" className="block text-[11px] font-semibold text-slate-700">
+                  Bülteni Manuel Yapıştır
+                </label>
+                <textarea
+                  id="manual-bulletin-textarea"
+                  rows={6}
+                  value={manualBulletinText}
+                  onChange={(e) => setManualBulletinText(e.target.value)}
+                  placeholder="Nesine'den kopyaladığınız 15 maçlık bülten listesini ve oynanma yüzdelerini buraya yapıştırın (Örn: 1. Galatasaray - Fenerbahçe %58 %22 %20 ...)"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder-slate-400 focus:border-emerald-600 focus:outline-none font-mono"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-500 tabular-nums">
+                    {manualBulletinText.trim().length > 0
+                      ? `${manualBulletinText.trim().split(/\r?\n/).filter((l) => l.trim()).length} satır yapıştırıldı`
+                      : '429 arama kotası dolduğunda veya özel bülten için kullanın'}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {manualBulletinText.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={isLoading}
+                        onClick={() => setManualBulletinText('')}
+                        className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-white hover:bg-slate-100 text-slate-600 border border-slate-300 cursor-pointer"
+                      >
+                        Temizle
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={isLoading || manualBulletinText.trim().length < 20}
+                      onClick={() => void handleGenerateWithGemini(true, true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white shadow-2xs transition-colors cursor-pointer"
+                    >
+                      {isLoading ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Hazırlanıyor...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="w-3.5 h-3.5" />
+                          <span>Yapıştırılan Bültenden Kupon Üret</span>
+                        </>
+                      )}
+                    </button>
                   </div>
                 </div>
               </div>
             )}
           </div>
-
-          {errorMsg && (
-            <div
-              role="alert"
-              className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800 flex items-start gap-2.5"
-            >
-              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <div className="font-bold">Gemini Kupon Üretimi Başarısız</div>
-                <div>{errorMsg}</div>
-              </div>
-            </div>
           )}
         </div>
       </section>
@@ -1303,18 +1614,22 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
                 <tr>
                   <th className="px-3 py-2.5 font-semibold w-20">Maç No</th>
                   <th className="px-3 py-2.5 font-semibold">Karşılaşma</th>
-                  <th className="px-3 py-2.5 font-semibold">Oynanma Oranları</th>
+                  <th className="px-3 py-2.5 font-semibold">Gemini Dış Oranı</th>
                   <th className="px-3 py-2.5 font-semibold text-center">Gemini Tahmini [1/0/2]</th>
                   <th className="px-3 py-2.5 font-semibold">Statü</th>
                   <th className="px-3 py-2.5 font-semibold">Kısa Analiz Gerekçesi</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200/80 tabular-nums">
-                {geminiCoupon.matches.map((m) => {
+                {geminiCoupon.matches.map((m, idx) => {
                   const picks = geminiCoupon.selections[m.id] ?? m.picks;
                   const status: 'Banko' | 'Çifte' | 'Kapalı' =
                     picks.length === 1 ? 'Banko' : picks.length === 2 ? 'Çifte' : 'Kapalı';
                   const isLocked = lockedIds.has(m.id);
+                  const engMatch = engineMatches[idx] || currentMatches[idx];
+                  const trap = engMatch
+                    ? evaluateTrapRisk(engMatch, getBlendedWeights(engMatch, ytChannels, geminiCoupon))
+                    : { isTrap: false, reason: '' };
                   const statusCls =
                     status === 'Banko'
                       ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
@@ -1350,6 +1665,15 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
                           <span className="text-slate-400">–</span>
                           <TeamCrest name={m.away} size="xs" />
                           <span>{m.away}</span>
+                          {trap.isTrap && (
+                            <span
+                              title={trap.reason}
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-[10px] font-bold text-amber-800"
+                            >
+                              <AlertTriangle className="w-3 h-3 text-amber-600" />
+                              <span>Tuzak</span>
+                            </span>
+                          )}
                         </div>
                       </td>
 
@@ -1473,7 +1797,7 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
                 <div className="text-[11px] text-slate-500 mt-0.5">
                   Ters {filters.upsetMin}–{filters.upsetMax} · Ardışık (1≤{filters.maxSeq1}, 0≤
                   {filters.maxSeqX}, 2≤{filters.maxSeq2}) ·{' '}
-                  {generation?.payoutBand?.label?.split('·')[0].trim() || '–'}
+                  {generation?.payoutBand?.label || '–'}
                 </div>
               </div>
             </div>
@@ -1515,15 +1839,17 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
                   <span>Kuponu Kopyala</span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={handleTransferToPool}
-                  disabled={cols.length === 0}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white shadow-xs transition-colors cursor-pointer"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Mevcut Kupon Havuzuna Aktar</span>
-                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={handleTransferToPool}
+                    disabled={cols.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white shadow-xs transition-colors cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Mevcut Kupon Havuzuna Aktar</span>
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -1560,7 +1886,7 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
             {geminiCoupon.groundingSources && geminiCoupon.groundingSources.length > 0 && (
               <div className="pt-2 border-t border-slate-200/80 space-y-1.5">
                 <div className="text-[11px] font-semibold text-slate-600">
-                  Google Arama Doğrulama Kaynakları
+                  Dış Kaynak Doğrulama Kaynakları
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {geminiCoupon.groundingSources.map((src, i) => (
@@ -1587,35 +1913,50 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
             <div className="space-y-1">
               <div className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700">
                 <Filter className="w-3.5 h-3.5" />
-                <span>Oluşturma Öncesi Kilitli Maç &amp; Bütçe Hazırlığı</span>
+                <span>
+                  {isAdmin
+                    ? 'Oluşturma Öncesi Kilitli Maç & Bütçe Hazırlığı'
+                    : 'Haftanın Vitrin YZ Kuponu Henüz Oluşturulmadı'}
+                </span>
               </div>
               <p className="text-xs text-slate-600">
-                “Gemini ile Güncel Kupon Oluştur” butonuna bastığınızda Gemini Flash bugünün tarihiyle (
-                <strong>{todayDisplay}</strong>) Google Arama yaparak en yakın Spor Toto bültenini ve
-                oynanma yüzdelerini çeker. İsterseniz aşağıdan maç numarasına göre kilitli tercih (1/0/2)
-                belirleyebilirsiniz.
+                {isAdmin
+                  ? '“Kupon Yap / Oluştur” butonuna bastığınızda veritabanında zaten kayıtlı olan güncel hafta bülteni, oynanma oranları ve sakatlık/kadro analizleri tek bir düşük kotayla (web araması açmadan) değerlendirilir. Kadro ve bülten verilerini yenilemek için istediğiniz zaman “Verileri Güncelle” butonunu kullanabilirsiniz.'
+                  : 'Yetkili kullanıcı bu hafta için Gemini kuponu oluşturup veritabanına kaydettiğinde burada salt okunur olarak görüntülenebilir.'}
               </p>
             </div>
 
-            <button
-              type="button"
-              disabled={isLoading}
-              onClick={() => void handleGenerateWithGemini(false)}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {isLoading ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>Aranıyor...</span>
-                </>
-              ) : (
-                <>
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>Gemini ile Güncel Kupon Oluştur</span>
-                </>
-              )}
-            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                disabled={isLoading}
+                onClick={() => void handleGenerateWithGemini(false)}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {isLoading ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Kupon Hazırlanıyor...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Kupon Yap / Oluştur</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
+
+          {errorMsg && (
+            <div
+              role="alert"
+              className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800 flex items-start gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs tabular-nums">
             {currentMatches.map((m) => {
@@ -1634,7 +1975,8 @@ export const GeminiCouponTab: React.FC<GeminiCouponTabProps> = ({
                       {m.home} – {m.away}
                     </div>
                     <div className="text-[10px] text-slate-500">
-                      {isLocked ? `Kilitli: ${picks.map((p) => PICK_LABELS[p]).join('/')}` : 'Gemini belirleyecek'}
+                      <span className="font-mono mr-1.5">{m.date}</span>
+                      · {isLocked ? `Kilitli: ${picks.map((p) => PICK_LABELS[p]).join('/')}` : 'Gemini belirleyecek'}
                     </div>
                   </div>
                   <div className="flex items-center gap-1 shrink-0">

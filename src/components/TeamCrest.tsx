@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
+import { apiFetch } from '../utils/api';
 
 interface TeamCrestProps {
   name: string;
-  size?: 'xs' | 'sm' | 'md' | 'lg';
+  size?: '2xs' | 'xs' | 'sm' | 'md' | 'lg';
 }
 
 function normalizeClubKey(name: string): string {
@@ -181,7 +182,7 @@ function fetchDynamicLogo(name: string): Promise<string | null> {
   const existing = dynamicLogoInFlight.get(key);
   if (existing) return existing;
 
-  const p = fetch(`/api/team-logo?name=${encodeURIComponent(name)}`)
+  const p = apiFetch(`/api/team-logo?name=${encodeURIComponent(name)}`)
     .then(async (r) => {
       if (!r.ok) return null;
       const data = (await r.json()) as { logoUrl?: string | null };
@@ -242,8 +243,10 @@ export const TeamCrest: React.FC<TeamCrestProps> = ({ name, size = 'md' }) => {
       : size === 'md'
         ? 'w-8 h-8'
         : size === 'sm'
-          ? 'w-6 h-6'
-          : 'w-5 h-5';
+          ? 'w-5 h-5'
+          : size === 'xs'
+            ? 'w-4 h-4'
+            : 'w-3.5 h-3.5';
 
   if (logoUrl && !imgFailed) {
     return (
@@ -267,7 +270,9 @@ export const TeamCrest: React.FC<TeamCrestProps> = ({ name, size = 'md' }) => {
     <span
       aria-hidden="true"
       title={name}
-      className={`${dims} inline-flex items-center justify-center shrink-0 rounded-full bg-slate-100 border border-slate-300 text-[9px] font-mono font-bold text-slate-700 select-none`}
+      className={`${dims} inline-flex items-center justify-center shrink-0 rounded-full bg-slate-100 border border-slate-300 ${
+        size === '2xs' ? 'text-[7px]' : 'text-[9px]'
+      } font-mono font-bold text-slate-700 select-none`}
     >
       {computeAbbr(name)}
     </span>

@@ -1,6 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { Check, ExternalLink, Pencil, RefreshCw, ShieldAlert, TrendingUp, Users } from 'lucide-react';
-import { getBlendedWeights } from '../engine/totoEngine';
+import {
+  AlertTriangle,
+  Check,
+  ExternalLink,
+  Pencil,
+  RefreshCw,
+  ShieldAlert,
+  Sparkles,
+  TrendingUp,
+  Users
+} from 'lucide-react';
+import { evaluateTrapRisk, getBlendedWeights } from '../engine/totoEngine';
 import { FormResult, GeminiCouponData, MatchItem, YouTubeChannel } from '../types/toto';
 import { TeamCrest } from './TeamCrest';
 
@@ -14,9 +24,10 @@ interface MatchAnalysisPaneProps {
     matchId: number,
     patch: { missingHome: string; missingAway: string; lineupHome: string; lineupAway: string }
   ) => void;
-  onRefreshMatchIntel?: (match: MatchItem) => void;
+  onRefreshMatchIntel?: (match: MatchItem, forceGemini?: boolean) => void;
   isRefreshingIntel?: boolean;
   compact?: boolean;
+  isAdmin?: boolean;
 }
 
 function FormSquare({ result, title }: { result: FormResult; title?: string }) {
@@ -143,9 +154,11 @@ export const MatchAnalysisPane: React.FC<MatchAnalysisPaneProps> = ({
   onUpdateSquadInfo,
   onRefreshMatchIntel,
   isRefreshingIntel = false,
-  compact = false
+  compact = false,
+  isAdmin = false
 }) => {
   const evalData = getBlendedWeights(match, ytChannels, geminiCoupon);
+  const trapRisk = evaluateTrapRisk(match, evalData);
   const sofaQuery = encodeURIComponent(`${match.home} ${match.away}`);
   const cleanMissingHome = isGenericPlaceholder(match.missing?.home) ? '' : (match.missing?.home ?? '');
   const cleanMissingAway = isGenericPlaceholder(match.missing?.away) ? '' : (match.missing?.away ?? '');
@@ -259,6 +272,13 @@ export const MatchAnalysisPane: React.FC<MatchAnalysisPaneProps> = ({
           </div>
         </div>
 
+        {trapRisk.isTrap && (
+          <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <span>{trapRisk.reason}</span>
+          </p>
+        )}
+
         {evalData.valuePick && (
           <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
             Değer Sinyali: Karma model <strong>{evalData.valuePick}</strong> seçeneğini halkoyuna göre daha güçlü görüyor.
@@ -279,16 +299,29 @@ export const MatchAnalysisPane: React.FC<MatchAnalysisPaneProps> = ({
             )}
           </div>
           <div className="flex items-center gap-1.5">
-            {onRefreshMatchIntel && (
-              <button
-                type="button"
-                onClick={() => onRefreshMatchIntel(match)}
-                disabled={isRefreshingIntel}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 border border-slate-200 transition-colors cursor-pointer"
-              >
-                <RefreshCw className={`w-3 h-3 ${isRefreshingIntel ? 'animate-spin text-emerald-600' : ''}`} />
-                <span>{isRefreshingIntel ? 'Taranıyor' : 'Yenile'}</span>
-              </button>
+            {isAdmin && onRefreshMatchIntel && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onRefreshMatchIntel(match, false)}
+                  disabled={isRefreshingIntel}
+                  title="Çoklu kaynaktan kadro ve eksikleri yenile"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 border border-slate-200 transition-colors cursor-pointer"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isRefreshingIntel ? 'animate-spin text-emerald-600' : ''}`} />
+                  <span>{isRefreshingIntel ? 'Taranıyor' : 'Yenile'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRefreshMatchIntel(match, true)}
+                  disabled={isRefreshingIntel}
+                  title="Gemini ile bu maçın sakatlık, kadro ve maç yorumunu güncelle"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-emerald-800 border border-emerald-200 transition-colors cursor-pointer"
+                >
+                  <Sparkles className="w-3 h-3 text-emerald-600" />
+                  <span>Gemini Tara</span>
+                </button>
+              </>
             )}
             {onUpdateSquadInfo && (
               <button
@@ -420,7 +453,7 @@ export const MatchAnalysisPane: React.FC<MatchAnalysisPaneProps> = ({
 
         {!isEditingSquad && !hasAnySquadInfo && (
           <p className="text-[11px] text-slate-500">
-            Kadro ve sakatlık verileri otomatik zamanlamayla güncellenir; dilerseniz &ldquo;Düzenle&rdquo; ile elle girebilirsiniz.
+            Kadro ve sakatlık verileri yetkili “Verileri Güncelle” işlemiyle yüklenir; dilerseniz “Düzenle” ile elle girebilirsiniz.
           </p>
         )}
       </div>

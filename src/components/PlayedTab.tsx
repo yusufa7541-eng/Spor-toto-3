@@ -8,8 +8,10 @@ import {
   RefreshCw,
   Scissors,
   Trash2,
+  Trophy,
   X
 } from 'lucide-react';
+import { evaluateColumnsPayout } from '../engine/totoEngine';
 import { LiveMatchStatus, MatchItem, PickOption, PlayedCoupon } from '../types/toto';
 
 interface PlayedTabProps {
@@ -132,6 +134,10 @@ export const PlayedTab: React.FC<PlayedTabProps> = ({
   }, [isUnifiedAllPlayed, reallyPlayedList, activeCoupon]);
 
   const targetCols = useMemo(() => indexedCols.map((x) => x.col), [indexedCols]);
+  const activePayout = useMemo(
+    () => evaluateColumnsPayout(matches, targetCols),
+    [matches, targetCols]
+  );
   const playedMatchesCount = matches.filter((m) => !!matchResults[m.id]).length;
   const liveCount = matches.filter((m) => liveStatuses[m.id]?.state === 'in').length;
 
@@ -190,7 +196,11 @@ export const PlayedTab: React.FC<PlayedTabProps> = ({
     // En çok doğru / en az yanlış olandan aşağıya sırala (15 -> 14 -> 13 -> 12 -> Kaybeden)
     rows.sort((a, b) => a.wrong - b.wrong || b.correct - a.correct || a.idx - b.idx);
 
-    return { rows, c15, c14, c13, c12, cLost };
+    const won15 = rows.filter((r) => r.correct === 15).length;
+    const won14 = rows.filter((r) => r.correct === 14).length;
+    const won13 = rows.filter((r) => r.correct === 13).length;
+
+    return { rows, c15, c14, c13, c12, cLost, won15, won14, won13 };
   }, [indexedCols, matches, matchResults, playedMatchesCount]);
 
   const lastSyncLabel = useMemo(() => {
@@ -209,7 +219,7 @@ export const PlayedTab: React.FC<PlayedTabProps> = ({
             {!ballImgError && (
               <div className="w-12 h-12 rounded-xl overflow-hidden border border-emerald-200 bg-emerald-100 shrink-0 hidden sm:block">
                 <img
-                  src="/src/assets/images/card_match_ball_1796651452443.jpg"
+                  src="/src/assets/images/card_match_ball_1796651452443.webp"
                   alt="Yeşil sahada maç topu"
                   referrerPolicy="no-referrer"
                   onError={() => setBallImgError(true)}
@@ -297,15 +307,28 @@ export const PlayedTab: React.FC<PlayedTabProps> = ({
 
         {/* Action Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-200">
-          <div className="text-xs text-slate-600 tabular-nums">
-            Bu Hafta Gerçekten Oynanan:{' '}
-            <strong className="text-slate-900">
-              {reallyPlayedList.length} kupon · {realColsTotal} kolon
-            </strong>{' '}
-            <span aria-hidden="true">·</span> Toplam Harcama:{' '}
-            <strong className="font-mono text-emerald-700">
-              {realCostTotal.toLocaleString('tr-TR')} TL
-            </strong>
+          <div className="text-xs text-slate-600 tabular-nums flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span>
+              Bu Hafta Gerçekten Oynanan:{' '}
+              <strong className="text-slate-900">
+                {reallyPlayedList.length} kupon · {realColsTotal} kolon
+              </strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Toplam Harcama:{' '}
+              <strong className="font-mono text-emerald-700">
+                {realCostTotal.toLocaleString('tr-TR')} TL
+              </strong>
+            </span>
+            {targetCols.length > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-semibold text-amber-700">
+                  {activePayout.label} (Halkoyu %{activePayout.avgPublicPct})
+                </span>
+              </>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
@@ -496,6 +519,30 @@ export const PlayedTab: React.FC<PlayedTabProps> = ({
             </div>
           </div>
         </div>
+
+        {(evaluation.won15 > 0 || evaluation.won14 > 0 || evaluation.won13 > 0) && (
+          <div
+            role="status"
+            className="bg-emerald-600 text-white rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 shadow-sm"
+          >
+            <div className="flex items-center gap-2 text-xs sm:text-sm font-bold">
+              <Trophy className="w-4 h-4 text-amber-300 shrink-0" />
+              <span>
+                Kazanç Bildirimi:{' '}
+                {[
+                  evaluation.won15 > 0 ? `${evaluation.won15} kolon 15 BİLDİ` : '',
+                  evaluation.won14 > 0 ? `${evaluation.won14} kolon 14 BİLDİ` : '',
+                  evaluation.won13 > 0 ? `${evaluation.won13} kolon 13 BİLDİ` : ''
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+            </div>
+            <span className="text-[11px] text-emerald-100 font-medium">
+              En başarılı kolonlar matrisin en üstünde listelenir.
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Live 15-Match Quick Scoreboard Strip */}
@@ -518,17 +565,26 @@ export const PlayedTab: React.FC<PlayedTabProps> = ({
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
-          {matches.map((m) => {
+          {matches.map((m, mi) => {
             const st = liveStatuses[m.id];
             const res = matchResults[m.id];
             const score = matchScores[m.id];
             const isLive = st?.state === 'in';
             const isDone = st?.state === 'post' || (!st && !!res);
+            let c1 = 0;
+            let cX = 0;
+            let c2 = 0;
+            for (const col of targetCols) {
+              const p = col[mi];
+              if (p === '1') c1++;
+              else if (p === 'X') cX++;
+              else if (p === '2') c2++;
+            }
 
             return (
               <div
                 key={m.id}
-                className={`rounded-xl border px-2.5 py-2 text-[11px] flex items-center justify-between gap-2 tabular-nums ${
+                className={`rounded-xl border px-2.5 py-2 text-[11px] flex flex-col justify-between gap-1.5 tabular-nums ${
                   isLive
                     ? 'bg-emerald-50/70 border-emerald-300'
                     : isDone
@@ -536,38 +592,64 @@ export const PlayedTab: React.FC<PlayedTabProps> = ({
                       : 'bg-white border-slate-200/80'
                 }`}
               >
-                <div className="min-w-0">
-                  <div className="font-semibold text-slate-800 truncate">
-                    {m.id}. {m.home} – {m.away}
-                  </div>
-                  <div className="text-[10px] text-slate-500">
-                    {isLive
-                      ? `${st.label || 'CANLI'}`
-                      : isDone
-                        ? st?.label || 'MS'
-                        : m.date}
-                  </div>
-                </div>
-                <div className="shrink-0 text-right">
-                  {res ? (
-                    <div className="flex flex-col items-end gap-0.5">
-                      <span className="font-mono font-bold text-slate-900">
-                        {score || '–'}
-                      </span>
-                      <span
-                        className={`px-1.5 py-0.2 rounded text-[10px] font-mono font-bold ${
-                          isLive
-                            ? 'bg-emerald-600 text-white'
-                            : 'bg-slate-800 text-white'
-                        }`}
-                      >
-                        {res}
-                      </span>
+                <div className="flex items-start justify-between gap-1.5">
+                  <div className="min-w-0">
+                    <div className="text-[10.5px] leading-tight font-semibold text-slate-800 break-words">
+                      {m.id}. {m.home} – {m.away}
                     </div>
-                  ) : (
-                    <span className="text-[10px] font-mono text-slate-400">–</span>
-                  )}
+                    <div className="text-[10px] text-slate-500">
+                      <span className="font-mono">{m.date}</span>
+                      {(isLive || isDone) && (
+                        <span className={isLive ? ' text-emerald-700 font-bold' : ' text-slate-700 font-semibold'}>
+                          {' · '}{isLive ? st.label || 'CANLI' : st?.label || 'MS'}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="shrink-0 text-right">
+                    {res ? (
+                      <div className="flex flex-col items-end gap-0.5">
+                        <span className="font-mono font-bold text-slate-900">
+                          {score || '–'}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${
+                            isLive
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-slate-800 text-white'
+                          }`}
+                        >
+                          {res}
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="text-[10px] font-mono text-slate-400">–</span>
+                    )}
+                  </div>
                 </div>
+
+                {targetCols.length > 0 && (
+                  <div className="flex items-center gap-1 pt-1 border-t border-slate-200/70 text-[10px] font-mono">
+                    {(['1', 'X', '2'] as const).map((opt) => {
+                      const cnt = opt === '1' ? c1 : opt === 'X' ? cX : c2;
+                      const isHit = res === opt;
+                      return (
+                        <span
+                          key={opt}
+                          className={`flex-1 text-center py-0.5 rounded border ${
+                            isHit
+                              ? 'bg-emerald-600 text-white border-emerald-600 font-bold'
+                              : cnt > 0
+                                ? 'bg-slate-100 text-slate-800 border-slate-200 font-semibold'
+                                : 'bg-white text-slate-400 border-slate-200/70'
+                          }`}
+                        >
+                          {opt}:{cnt}
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             );
           })}

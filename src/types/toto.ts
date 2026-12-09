@@ -3,7 +3,7 @@ export type LeagueCode = 'TR' | 'EU';
 export type FormResult = 'G' | 'B' | 'M';
 export type SystemMode = 'exact' | 'g14' | 'g13' | 'g12';
 export type BulletinMode = 'play' | 'live';
-export type TabId = 'bulletin' | 'ai' | 'gemini' | 'youtube' | 'played' | 'history';
+export type TabId = 'bulletin' | 'studio' | 'youtube' | 'played' | 'history';
 
 export interface MatchPercentages {
   '1': number;
@@ -93,17 +93,24 @@ export interface FilterPreset {
   upsetMax: number;
   minTL?: number;
   maxTL?: number;
+  updatedAtISO?: string;
 }
 
 export interface YouTubeChannel {
   id: number;
   name: string;
   handle?: string;
+  channelId?: string;
   url: string;
   videoUrl: string;
+  videoPublishedAt?: string;
+  weekNo?: number;
+  fixtureSig?: string;
   summary: string;
   picks: Record<number, PickOption[]>;
   comments: Record<number, string>;
+  picksByKey?: Record<string, PickOption[]>;
+  commentsByKey?: Record<string, string>;
   video_id?: string;
 }
 
@@ -112,9 +119,21 @@ export interface PlayedCoupon {
   name: string;
   createdAt: string;
   createdAtISO: string;
+  updatedAtISO?: string;
   unitPrice: number;
   isPlayed: boolean;
+  weekNo?: number;
+  fixtureSig?: string;
   columns: PickOption[][];
+}
+
+export interface LiveBulletinState {
+  weekNo: number;
+  matches: MatchItem[];
+  matchResults: Record<number, PickOption | null>;
+  matchScores: Record<number, string>;
+  liveStatuses: Record<number, LiveMatchStatus>;
+  allFinishedAtISO: string | null;
 }
 
 export interface HistoryColumnSummary {
@@ -126,6 +145,7 @@ export interface HistoryWeek {
   id: string;
   title: string;
   createdAtISO: string;
+  updatedAtISO?: string;
   playedMatches: number;
   totalColumns: number;
   costTl: number;
@@ -137,6 +157,31 @@ export interface HistoryWeek {
   summary13: number;
   summary12: number;
   topColumns: HistoryColumnSummary[];
+}
+
+export interface VaultDeletedIds {
+  coupons: Record<string, string>;
+  history: Record<string, string>;
+  presets: Record<string, string>;
+}
+
+export interface UserVaultState {
+  weekNo?: number;
+  selections: Record<number, PickOption[]>;
+  customBanko: Record<number, PickOption>;
+  filters: FilterConfig;
+  customGroupIds: number[];
+  customPresets: FilterPreset[];
+  playedCoupons: PlayedCoupon[];
+  historyWeeks: HistoryWeek[];
+  userNotes: Record<number, string>;
+  userNotesUpdatedAt?: Record<number, string>;
+  matchResults?: Record<number, PickOption | null>;
+  matchScores?: Record<number, string>;
+  aiCoupon: AiCouponData;
+  geminiCoupon: GeminiCouponData | null;
+  deletedIds: VaultDeletedIds;
+  preferencesUpdatedAtISO?: string;
 }
 
 export interface AiCouponStats {
@@ -155,6 +200,7 @@ export interface AiCouponVariant {
   profile: AiFilterProfile;
   title: string;
   subtitle: string;
+  comment?: string;
   selections: Record<number, PickOption[]>;
   columns: PickOption[][];
   appliedFilters: FilterConfig;
@@ -170,6 +216,7 @@ export interface AiCouponData {
   minTL: number;
   maxTL: number;
   strategy: 'balanced' | 'safe' | 'contrarian';
+  comment?: string;
   activeProfile?: AiFilterProfile;
   variants?: Record<AiFilterProfile, AiCouponVariant>;
   appliedFilters?: FilterConfig;
@@ -240,7 +287,16 @@ export interface GeminiGroundingSource {
   uri: string;
 }
 
+export interface TrapRiskInfo {
+  isTrap: boolean;
+  reason: string;
+  fav: PickOption;
+  favPct: number;
+}
+
 export interface GeminiCouponData {
+  weekNo?: number;
+  fixtureSignature?: string;
   weekTitle: string;
   strategySummary: string;
   searchDateLabel: string;
@@ -259,6 +315,7 @@ export interface GeminiCouponData {
   targetDoubles?: number | null;
   targetTriples?: number | null;
   targetComboMode?: 'auto' | 'exact' | 'filtered';
+  isManual?: boolean;
   fromCache?: boolean;
   cachedAtISO?: string;
 }

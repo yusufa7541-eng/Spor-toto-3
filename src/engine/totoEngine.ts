@@ -8,6 +8,7 @@ import {
   PayoutBand,
   PickOption,
   SystemMode,
+  TrapRiskInfo,
   YouTubeChannel
 } from '../types/toto';
 
@@ -105,9 +106,100 @@ function normalizeTeamToken(raw: string): string {
     .replace(/ı/g, 'i')
     .replace(/ö/g, 'o')
     .replace(/ç/g, 'c')
+    .replace(/\b(fc|cf|sc|ac|as|rc|rb|fk|sk|sv|afc|bsc)\b/g, ' ')
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+export function normalizeTeamKey(home: string, away: string): string {
+  return `${normalizeTeamToken(home)}|${normalizeTeamToken(away)}`;
+}
+
+function teamTokensCompatible(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  if (a === b || a.includes(b) || b.includes(a)) return true;
+  const toksA = a.split(' ').filter((t) => t.length >= 3);
+  const toksB = b.split(' ').filter((t) => t.length >= 3);
+  return toksA.some((ta) => toksB.some((tb) => ta === tb || ta.includes(tb) || tb.includes(ta)));
+}
+
+function matchKeyCompatible(match: MatchItem, key: string): boolean {
+  const [kh, ka] = key.split('|');
+  if (!kh || !ka) return false;
+  return (
+    teamTokensCompatible(normalizeTeamToken(match.home), kh) &&
+    teamTokensCompatible(normalizeTeamToken(match.away), ka)
+  );
+}
+
+export function findChannelPickForMatch(
+  ch: YouTubeChannel,
+  m: MatchItem,
+  activeWeekNo?: number
+): PickOption[] {
+  if (
+    typeof activeWeekNo === 'number' &&
+    activeWeekNo > 0 &&
+    typeof ch.weekNo === 'number' &&
+    ch.weekNo > 0 &&
+    ch.weekNo !== activeWeekNo
+  ) {
+    return [];
+  }
+
+  const exactKey = normalizeTeamKey(m.home, m.away);
+  if (ch.picksByKey) {
+    if (Array.isArray(ch.picksByKey[exactKey])) {
+      return ch.picksByKey[exactKey];
+    }
+    for (const [k, val] of Object.entries(ch.picksByKey)) {
+      if (matchKeyCompatible(m, k) && Array.isArray(val) && val.length > 0) {
+        return val;
+      }
+    }
+  }
+
+  // Fallback to numeric slot only when channel is unmarked or explicitly synced to active week
+  if (
+    typeof activeWeekNo === 'number' &&
+    activeWeekNo > 0 &&
+    typeof ch.weekNo === 'number' &&
+    ch.weekNo !== activeWeekNo
+  ) {
+    return [];
+  }
+  return ch.picks?.[m.id] ?? [];
+}
+
+export function findChannelCommentForMatch(
+  ch: YouTubeChannel,
+  m: MatchItem,
+  activeWeekNo?: number
+): string {
+  if (
+    typeof activeWeekNo === 'number' &&
+    activeWeekNo > 0 &&
+    typeof ch.weekNo === 'number' &&
+    ch.weekNo > 0 &&
+    ch.weekNo !== activeWeekNo
+  ) {
+    return '';
+  }
+
+  const exactKey = normalizeTeamKey(m.home, m.away);
+  if (ch.commentsByKey) {
+    if (typeof ch.commentsByKey[exactKey] === 'string' && ch.commentsByKey[exactKey].trim()) {
+      return ch.commentsByKey[exactKey];
+    }
+    for (const [k, val] of Object.entries(ch.commentsByKey)) {
+      if (matchKeyCompatible(m, k) && typeof val === 'string' && val.trim()) {
+        return val;
+      }
+    }
+  }
+
+  return ch.comments?.[m.id] ?? '';
 }
 
 function findGeminiPicksForMatch(
@@ -146,30 +238,39 @@ export function getBlendedWeights(
   ytChannels: YouTubeChannel[],
   geminiCoupon?: GeminiCouponData | null
 ): BlendedMatchEval {
-  // 1) Pure 5-match form score (~15% weight)
+  // 1) Pure 5-match form score (~12-18% weight)
   const hRaw = computeFormScore(m.form?.home);
   const aRaw = computeFormScore(m.form?.away);
   const hForm = Math.max(8, hRaw + 5); // slight home edge
   const aForm = Math.max(8, aRaw);
 
+  const formDiff = Math.abs(hForm - aForm);
   const draws =
     (m.form?.home ?? []).filter((r) => r === 'B').length +
     (m.form?.away ?? []).filter((r) => r === 'B').length;
 
-  const xForm = 14 + draws * 3 + Math.max(0, 25 - Math.abs(hForm - aForm) * 0.4) * 0.5;
-  const formTot = Math.max(1, hForm + xForm + aForm);
+  // Keep draw share realistic (~15-28%) so evenly matched form never dwarfs side probabilities
+  const xFormShare = Math.min(28, Math.max(15, 21 + draws * 1.1 - formDiff * 0.12));
+  const sideFormTot = Math.max(1, hForm + aForm);
   const formDist = {
-    '1': (hForm / formTot) * 100,
-    X: (xForm / formTot) * 100,
-    '2': (aForm / formTot) * 100
+    '1': (hForm / sideFormTot) * (100 - xFormShare),
+    X: xFormShare,
+    '2': (aForm / sideFormTot) * (100 - xFormShare)
   };
 
-  // 2) Dedicated injury / absence signal (~5% weight)
+  // 2) Public Spor Toto % (core probability anchor)
+  const base = {
+    '1': m.pct['1'] ?? 34,
+    X: m.pct['X'] ?? 33,
+    '2': m.pct['2'] ?? 33
+  };
+
+  // 3) Dedicated injury / absence signal (~5-8% weight), anchored to base odds rather than flat draw boost
   const pHome = injuryPenalty(m.missing?.home);
   const pAway = injuryPenalty(m.missing?.away);
-  const hInj = Math.max(8, 38 - pHome * 1.45 + pAway * 0.85);
-  const aInj = Math.max(8, 34 - pAway * 1.45 + pHome * 0.85);
-  const xInj = 28 + Math.min(10, (pHome + pAway) * 0.35);
+  const hInj = Math.max(4, base['1'] - pHome * 0.9 + pAway * 0.6);
+  const aInj = Math.max(4, base['2'] - pAway * 0.9 + pHome * 0.6);
+  const xInj = Math.max(10, Math.min(35, base.X + (pHome + pAway) * 0.25));
   const injTot = Math.max(1, hInj + xInj + aInj);
   const injDist = {
     '1': (hInj / injTot) * 100,
@@ -177,26 +278,26 @@ export function getBlendedWeights(
     '2': (aInj / injTot) * 100
   };
 
-  // 3) Public Spor Toto % (~20% weight)
-  const base = {
-    '1': m.pct['1'] ?? 34,
-    X: m.pct['X'] ?? 33,
-    '2': m.pct['2'] ?? 33
-  };
-
-  // 4) YouTube consensus (~20% weight when channels voted)
+  // 4) YouTube consensus (multi-pick votes lean proportionally toward public favorite inside selected pair)
   const ytVotes: Record<PickOption, number> = { '1': 0, X: 0, '2': 0 };
   let activeCh = 0;
   const summaryArr: string[] = [];
 
   ytChannels.forEach((ch) => {
-    const arr = ch.picks?.[m.id] ?? [];
+    const arr = findChannelPickForMatch(ch, m);
     if (arr.length > 0) {
       activeCh++;
       summaryArr.push(`${ch.name}: ${arr.join('/')}`);
-      const share = 1 / arr.length;
+      const equalShare = 1 / arr.length;
+      const selPctSum = Math.max(
+        1,
+        arr.reduce((acc, o) => acc + Math.max(5, base[o] ?? 20), 0)
+      );
       arr.forEach((o) => {
-        if (ytVotes[o] !== undefined) ytVotes[o] += share;
+        if (ytVotes[o] !== undefined) {
+          const pctShare = Math.max(5, base[o] ?? 20) / selPctSum;
+          ytVotes[o] += 0.65 * equalShare + 0.35 * pctShare;
+        }
       });
     }
   });
@@ -207,7 +308,7 @@ export function getBlendedWeights(
     '2': activeCh > 0 ? (ytVotes['2'] / activeCh) * 100 : 0
   };
 
-  // 5) Gemini coupon signal (~40% weight when Gemini coupon is present)
+  // 5) Gemini coupon signal (when Gemini coupon is present)
   const gemMatch = findGeminiPicksForMatch(m, geminiCoupon);
   const gemDist: Record<PickOption, number> = { '1': 0, X: 0, '2': 0 };
   if (gemMatch) {
@@ -237,12 +338,13 @@ export function getBlendedWeights(
     }
   }
 
-  // Exact target weights: 40% Gemini, 20% Halkoyu, 20% YouTube, 15% Form, 5% Sakatlık
-  const wGem = gemMatch ? 0.40 : 0;
-  const wPub = 0.20;
-  const wYt = activeCh > 0 ? 0.20 : 0;
-  const wForm = 0.15;
-  const wInj = 0.05;
+  // Balanced weights: keep public/ideal odds as strong anchor and scale YouTube weight by channel consensus count
+  const ytConsensusFactor = activeCh > 0 ? Math.min(1, activeCh / 3) : 0;
+  const wGem = gemMatch ? 0.35 : 0;
+  const wPub = gemMatch ? 0.32 : 0.52;
+  const wYt = ytConsensusFactor * (gemMatch ? 0.16 : 0.24);
+  const wForm = gemMatch ? 0.12 : 0.16;
+  const wInj = gemMatch ? 0.05 : 0.08;
   const wSum = wGem + wPub + wYt + wForm + wInj;
 
   const weights = { ...base };
@@ -283,11 +385,61 @@ export function getBlendedWeights(
   };
 }
 
+export function evaluateTrapRisk(m: MatchItem, evalData: BlendedMatchEval): TrapRiskInfo {
+  const fav = getDefaultFavorite(m);
+  const favPct = Math.round(m.pct?.[fav] ?? 0);
+  if (favPct < 75) {
+    return { isTrap: false, reason: '', fav, favPct };
+  }
+
+  const favFormWeak =
+    (fav === '1' && evalData.homeScore < 60) ||
+    (fav === '2' && evalData.awayScore < 60);
+  const favMissingPenalty =
+    fav === '1'
+      ? injuryPenalty(m.missing?.home)
+      : fav === '2'
+        ? injuryPenalty(m.missing?.away)
+        : 0;
+  const weightDrop = Math.round((favPct - evalData.weights[fav]) * 10) / 10;
+
+  if (
+    favFormWeak ||
+    evalData.overplayedFavorite ||
+    weightDrop >= 8 ||
+    favMissingPenalty >= 4.5
+  ) {
+    const reasons: string[] = [];
+    if (favFormWeak) {
+      reasons.push(
+        `son 5 maç formu zayıf (${fav === '1' ? evalData.homeScore : evalData.awayScore}/100)`
+      );
+    }
+    if (favMissingPenalty >= 4.5) {
+      reasons.push('kritik eksik/cezalı yükü yüksek');
+    }
+    if (evalData.overplayedFavorite || weightDrop >= 8) {
+      reasons.push(`model ağırlığı halkoyunun %${Math.round(weightDrop)} puan altında`);
+    }
+    return {
+      isTrap: true,
+      reason: `Tuzak Riski: Halkoyu %${favPct} ile ${fav} seçeneğine yığılmış ancak ${reasons.join(', ')}.`,
+      fav,
+      favPct
+    };
+  }
+
+  return { isTrap: false, reason: '', fav, favPct };
+}
+
 export function getMatchRiskTags(m: MatchItem, evalData?: BlendedMatchEval): string[] {
   const tags: string[] = [];
   const missAll = `${m.missing?.home ?? ''} ${m.missing?.away ?? ''}`.toLowerCase();
   const noteLow = `${m.note ?? ''} ${m.standings?.home ?? ''}`.toLowerCase();
 
+  if (evalData && evaluateTrapRisk(m, evalData).isTrap) {
+    tags.push('Tuzak Riski');
+  }
   if (missAll.includes('sınırda') || missAll.includes('kart')) {
     tags.push('Kart Sınırı');
   }
@@ -344,20 +496,20 @@ export function evaluateColumnsPayout(
   const score = Math.max(0, Math.min(100, Math.round((65 - avgPublicPct) * 1.6 + avgSurp * 5.2)));
 
   let level: PayoutBand['level'] = 'balanced';
-  let label = 'Orta-Yüksek · Dengeli İkramiye';
+  let label = 'İkramiye Potansiyeli: Dengeli';
 
   if (score < 34) {
     level = 'low';
-    label = 'Düşük İkramiye · Favori Ağırlıklı';
-  } else if (score < 60) {
+    label = 'İkramiye Potansiyeli: Düşük';
+  } else if (score < 62) {
     level = 'balanced';
-    label = 'Orta-Yüksek · Dengeli İkramiye';
+    label = 'İkramiye Potansiyeli: Dengeli';
   } else if (score < 80) {
     level = 'high';
-    label = 'Yüksek İkramiye · Sürpriz Dengeli';
+    label = 'İkramiye Potansiyeli: Yüksek Sürpriz';
   } else {
     level = 'extreme';
-    label = 'Çok Yüksek · Devir Avcısı';
+    label = 'İkramiye Potansiyeli: Yüksek Sürpriz (Devir)';
   }
 
   return { label, level, avgPublicPct, score };
